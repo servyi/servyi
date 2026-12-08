@@ -1,0 +1,472 @@
+//! The loop of one thread (`docs/design.md`, 3), against an LLM that answers
+//! from a script.
+//!
+//! The scenario literals below are test data; they are the one class the
+//! inline_literal policy exempts via allow.
+#![allow(unknown_lints)] // plain clippy does not know the driver's lints
+#![allow(inline_literal)]
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use servyi_runtime::context::ContextStore;
+use servyi_runtime::context_id::ContextId;
+use servyi_runtime::engine::Engine;
+use servyi_runtime::llm::Llm;
+use servyi_runtime::task::Runner;
+
+const NO_REPLY: &str = "the scripted LLM has no reply left";
+const AFTER_EVERY_RECOVERY: &str = "after every recovery";
+const RUNTIME_DIR: &str = "agent";
+const CODE: &str = "code.ts";
+const STATES: &str = "states";
+const TWICE: usize = 2;
+
+/// What the context makes of a message: its block.
+fn block(id: &str, text: &str) -> String {
+    format!("--- {id} ---\n{text}\n")
+}
+
+/// An LLM that answers from a script — one reply per ask, in order — and
+/// keeps what it was asked.
+struct Scripted {
+    replies: Mutex<VecDeque<String>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    fn new(replies: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.iter().map(|r| r.to_string()).collect()),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl Llm for Scripted {
+    fn ask(&self, text: &str) -> Result<String, String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(text.to_string());
+        let mut replies = self.replies.lock().unwrap_or_else(|p| p.into_inner());
+        replies.pop_front().ok_or_else(|| NO_REPLY.to_string())
+    }
+}
+
+/// An LLM that, when asked, reads the thread's state off the disk first.
+struct Watching {
+    states: PathBuf,
+    thread: String,
+    seen: Mutex<Vec<Value>>,
+}
+
+impl Llm for Watching {
+    fn ask(&self, _text: &str) -> Result<String, String> {
+        let file = self.states.join(format!("{}.json", self.thread));
+        let stored = read(&file);
+        let state = serde_json::from_str(stored.trim()).expect("the stored state is JSON");
+        self.seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(state);
+        Ok("a reply".to_string())
+    }
+}
+
+/// A new thread's id.
+fn thread() -> ContextId {
+    ContextId::root().new_child()
+}
+
+/// Put the code where the runtime reads it.
+fn with_code(dir: &Path, code: &str) {
+    let agent = dir.join(RUNTIME_DIR);
+    std::fs::create_dir_all(&agent).expect("the runtime directory");
+    std::fs::write(agent.join(CODE), code).expect("the code is written");
+}
+
+/// A runner on a fresh engine over `dir`.
+fn runner(dir: &Path, llm: Arc<dyn Llm>) -> Runner {
+    let store = Arc::new(ContextStore::open(dir).expect("the store opens"));
+    let engine = Engine::new(store).expect("the engine starts");
+    Runner::new(engine, llm).expect("a runner")
+}
+
+/// A file's text. The runtime wrote the file, so not finding it is its fault.
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .expect("the file can be read")
+}
+
+/// A file under the runtime directory, parsed.
+fn stored(dir: &Path, name: &str) -> Value {
+    let text = read(&dir.join(RUNTIME_DIR).join(name));
+    serde_json::from_str(text.trim())
+        .map_err(|e| format!("{name}: {text:?}: {e}"))
+        .expect("the file holds JSON")
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text)
+        .map_err(|e| format!("not JSON: {text:?}: {e}"))
+        .expect("JSON")
+}
+
+const COUNTING: &str = "
+var TRANSITIONS = {
+  ask: function (s) {
+    return ['prompt ' + s.n, { next_transition: s.n < LIMIT ? 'ask' : 'use', n: s.n + 1 }];
+  },
+  use: function (s) { return { n: s.n, context: get_current_context(CTX_ID) }; }
+};
+var LIMIT = 2;
+";
+const START_AT_ONE: &str = r#"{"next_transition":"ask","n":1}"#;
+
+#[test]
+fn a_thread_runs_its_transitions_and_asks_the_llm_between_them() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), COUNTING);
+    let thread = thread();
+    let id = thread.to_string();
+    let llm = Scripted::new(&["first", "second"]);
+
+    let result = runner(dir.path(), llm.clone())
+        .run(&thread, START_AT_ONE)
+        .expect("the thread finishes");
+
+    // the Result, read by name
+    assert_eq!(
+        json_of(&result),
+        json!({
+            "n": 3,
+            "context": format!(
+                "{}{}",
+                block(&format!("{id}.1"), "first"),
+                block(&format!("{id}.2"), "second")
+            ),
+        })
+    );
+    // the first prompt goes out over an empty context, the second over the first reply
+    assert_eq!(
+        llm.asked(),
+        vec![
+            "prompt 1".to_string(),
+            format!("{}\n\nprompt 2", block(&format!("{id}.1"), "first")),
+        ]
+    );
+}
+
+#[test]
+fn the_state_is_on_disk_before_the_thread_goes_on() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), COUNTING);
+    let thread = thread();
+    let llm = Arc::new(Watching {
+        states: dir.path().join(RUNTIME_DIR).join(STATES),
+        thread: thread.to_string(),
+        seen: Mutex::new(Vec::new()),
+    });
+
+    let _result = runner(dir.path(), llm.clone())
+        .run(&thread, START_AT_ONE)
+        .expect("the thread finishes");
+
+    // what was stored when each prompt was asked: the state each transition returned
+    assert_eq!(
+        llm.seen.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        vec![
+            json!({"next_transition": "ask", "n": 2}),
+            json!({"next_transition": "use", "n": 3}),
+        ]
+    );
+}
+
+const ONLY_USE: &str = "
+var TRANSITIONS = {
+  use: function (s) { return { ok: true, n: s.n }; }
+};
+";
+const NAMELESS: &str = r#"{"next_transition":"nope","n":4}"#;
+const NAMES_NO_SUCH_FUNCTION: &str =
+    "The state names the transition \"nope\", and TRANSITIONS has no such function.";
+
+#[test]
+fn a_transition_the_code_does_not_have_sends_the_thread_to_recovery() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), ONLY_USE);
+    let thread = thread();
+    let id = thread.to_string();
+    let llm = Scripted::new(&["Sure.\n```js\nstate.next_transition = 'use';\n```\nThat fixes it."]);
+
+    let result = runner(dir.path(), llm.clone())
+        .run(&thread, NAMELESS)
+        .expect("the thread finishes after its recovery");
+
+    assert_eq!(json_of(&result), json!({"ok": true, "n": 4}));
+    // the LLM was asked once, with the fault in the context
+    let asked = llm.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].contains(&format!("--- {id}.1 ---\nFAULT: {NAMES_NO_SUCH_FUNCTION}")),
+        "{}",
+        asked[0]
+    );
+    // and the fault and the reply both stayed in the thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert_eq!(
+        context,
+        format!(
+            "{}{}",
+            block(
+                &format!("{id}.1"),
+                &format!("FAULT: {NAMES_NO_SUCH_FUNCTION}")
+            ),
+            block(
+                &format!("{id}.2"),
+                "Sure.\n```js\nstate.next_transition = 'use';\n```\nThat fixes it."
+            )
+        )
+    );
+}
+
+const FRAGILE: &str = "
+var TRANSITIONS = {
+  use: function (s) {
+    if (s.broken) { return s.missing.value; }
+    return { ok: true };
+  }
+};
+";
+
+#[test]
+fn an_error_a_transition_threw_sends_the_thread_to_recovery() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), FRAGILE);
+    let llm = Scripted::new(&["```js\nstate.broken = false;\n```"]);
+
+    let result = runner(dir.path(), llm.clone())
+        .run(&thread(), r#"{"next_transition":"use","broken":true}"#)
+        .expect("the thread finishes after its recovery");
+
+    assert_eq!(json_of(&result), json!({"ok": true}));
+    let asked = llm.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].contains("FAULT: The transition threw: "),
+        "{}",
+        asked[0]
+    );
+}
+
+// `ask` leaves a function on the state: not plain data. It moves the thread
+// on to `use`, so the fault is the transition's, not a loop of them.
+const NOT_PLAIN: &str = "
+var TRANSITIONS = {
+  ask: function (s) {
+    s.next_transition = 'use';
+    s.f = function () {};
+    return ['the prompt', s];
+  },
+  use: function (s) { return { n: s.n }; }
+};
+";
+const WAS_ASK: &str = "{\"next_transition\":\"use\",\"n\":1}";
+const REPAIR: &str = "```js\ndelete state.f;\n```";
+
+#[test]
+fn a_state_that_is_not_plain_data_is_repaired_before_it_is_stored() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), NOT_PLAIN);
+    let thread = thread();
+    let id = thread.to_string();
+    // `state.f = undefined` would not do: the property would stay, with a value
+    // a JSON round trip drops (M6), and the check would keep failing
+    let llm = Scripted::new(&[REPAIR, "the answer"]);
+
+    let result = runner(dir.path(), llm.clone())
+        .run(&thread, r#"{"next_transition":"ask","n":1}"#)
+        .expect("the thread finishes after its recovery");
+
+    assert_eq!(json_of(&result), json!({"n": 1}));
+    // the recovery, then the ordinary prompt
+    let asked = llm.asked();
+    // the recovery is asked with the serialized object and the first mismatch,
+    // in the design's format (2.8, 2.9)
+    let fault = format!(
+        "FAULT: the state does not survive being stored and restored. The line after this one names the first place where the restored object differs.\n.f: in original object <function> in restored object <missing>\nThe state, as it is now: {WAS_ASK}"
+    );
+    assert_eq!(asked.len(), TWICE);
+    assert_eq!(
+        asked[0],
+        format!(
+            "{}\n\n{}",
+            block(&format!("{id}.1"), &fault),
+            servyi_runtime::task::RECOVERY_REQUEST
+        )
+    );
+    // the ordinary prompt then goes out over the context the recovery left
+    assert_eq!(
+        asked[1],
+        format!(
+            "{}{}\n\nthe prompt",
+            block(&format!("{id}.1"), &fault),
+            block(&format!("{id}.2"), REPAIR)
+        )
+    );
+    // only plain data was stored
+    assert_eq!(
+        stored(dir.path(), &format!("states/{id}.json")),
+        json_of(WAS_ASK)
+    );
+}
+
+#[test]
+fn a_repair_that_does_not_run_is_reported_and_the_fault_is_tried_again() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), ONLY_USE);
+    let thread = thread();
+    let id = thread.to_string();
+    let llm = Scripted::new(&[
+        "```js\nstate.next_transition = ;\n```",
+        "```js\nstate.next_transition = 'use';\n```",
+    ]);
+
+    let result = runner(dir.path(), llm.clone())
+        .recoveries(TWICE)
+        .run(&thread, NAMELESS)
+        .expect("the thread finishes after the second repair");
+
+    assert_eq!(json_of(&result), json!({"ok": true, "n": 4}));
+    assert_eq!(llm.asked().len(), TWICE);
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(
+        context.contains("the repair the LLM sent did not run"),
+        "{context}"
+    );
+}
+
+#[test]
+fn a_thread_whose_fault_stays_stops_instead_of_asking_forever() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), ONLY_USE);
+    let llm = Scripted::new(&["I cannot help with that.", "Still cannot."]);
+
+    let err = runner(dir.path(), llm.clone())
+        .recoveries(TWICE)
+        .run(&thread(), NAMELESS)
+        .expect_err("the fault stays");
+
+    assert!(err.contains(AFTER_EVERY_RECOVERY), "{err}");
+    assert!(err.contains(NAMES_NO_SUCH_FUNCTION), "{err}");
+    assert_eq!(llm.asked().len(), TWICE);
+}
+
+#[test]
+fn a_thread_an_earlier_run_left_goes_on_from_its_stored_state() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let code = COUNTING.replace("var LIMIT = 2;", "var LIMIT = 3;");
+    with_code(dir.path(), &code);
+    let thread = thread();
+    let id = thread.to_string();
+
+    // the first run: one reply, then the provider fails
+    let first = Scripted::new(&["first"]);
+    let err = runner(dir.path(), first)
+        .run(&thread, START_AT_ONE)
+        .expect_err("the provider fails");
+    assert!(err.contains(NO_REPLY), "{err}");
+    assert_eq!(
+        stored(dir.path(), &format!("states/{id}.json")),
+        json!({"next_transition": "ask", "n": 3})
+    );
+
+    // the second run goes on from there; `initial` is not looked at
+    let second = Scripted::new(&["second"]);
+    let result = runner(dir.path(), second)
+        .run(&thread, r#"{"next_transition":"use","n":0}"#)
+        .expect("the thread finishes");
+    assert_eq!(
+        json_of(&result),
+        json!({
+            "n": 4,
+            "context": format!(
+                "{}{}",
+                block(&format!("{id}.1"), "first"),
+                block(&format!("{id}.2"), "second")
+            ),
+        })
+    );
+}
+
+#[test]
+fn a_state_with_quotes_breaks_and_far_characters_is_stored_and_restored_as_it_was() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(
+        dir.path(),
+        "var TRANSITIONS = { use: function (s) { return s; } };",
+    );
+    let thread = thread();
+    let initial = r#" {
+        "next_transition": "use",
+        "text": "it's a \"quote\", a \\ backslash, a \n line break, a \t tab, a \u0001 control, a \u2028 separator, café 日本語 😀",
+        "list": [1, "two", null, true]
+    }"#;
+
+    // twice: the second run starts from what the first one stored
+    for _ in 0..TWICE {
+        let result = runner(dir.path(), Scripted::new(&[]))
+            .run(&thread, initial)
+            .expect("the thread finishes");
+        assert_eq!(json_of(&result), json_of(initial));
+    }
+}
+
+#[test]
+fn code_that_does_not_compile_is_an_error_not_a_run() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(
+        dir.path(),
+        "var TRANSITIONS = { use: function (s) { return `a template literal`; } };",
+    );
+    let llm = Scripted::new(&[]);
+
+    let err = runner(dir.path(), llm.clone())
+        .run(&thread(), r#"{"next_transition":"use"}"#)
+        .expect_err("the code does not compile");
+
+    assert!(err.contains("the code does not run"), "{err}");
+    assert!(llm.asked().is_empty(), "nothing was asked");
+}
+
+#[test]
+fn a_prompt_that_is_not_a_string_is_a_fault() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(
+        dir.path(),
+        "var TRANSITIONS = { ask: function (s) { return [42, s]; } };",
+    );
+    let llm = Scripted::new(&["There is nothing to run in this reply."]);
+
+    let err = runner(dir.path(), llm.clone())
+        .recoveries(1)
+        .run(&thread(), r#"{"next_transition":"ask"}"#)
+        .expect_err("the prompt is not a string, and nothing repaired it");
+
+    assert!(
+        err.contains("The transition returned a prompt that is not a string: 42"),
+        "{err}"
+    );
+    assert_eq!(llm.asked().len(), 1);
+}
