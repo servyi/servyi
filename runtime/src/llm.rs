@@ -437,12 +437,12 @@ pub fn request(context: &str, prompt: &str) -> String {
 mod tests {
     use super::is_rate_limit;
 
-    const RATE_LIMITED: [&str; 3] = [
+    const RATE_LIMITED: &[&str] = &[
         "HTTP 429: too many requests",
         "code: 1302",
         "Rate_Limit hit",
     ];
-    const A_BAD_KEY: &str = "http status 401: bad key";
+    const NOT_A_RATE_LIMIT: &str = "http status 401: bad key";
 
     #[test]
     fn rate_limits_are_recognized_by_their_words() {
@@ -450,6 +450,6 @@ mod tests {
             assert!(is_rate_limit(reason), "{reason}");
         }
 
-        assert!(!is_rate_limit(A_BAD_KEY));
+        assert!(!is_rate_limit(NOT_A_RATE_LIMIT));
     }
 }
