@@ -7,7 +7,7 @@ Use the toolchain CI pins, `nightly-2026-09-21`, for everything that is checked 
 - Build: `cargo +nightly-2026-09-21 build --workspace`
 - Test: `cargo +nightly-2026-09-21 test --workspace`
 - Lint: CI runs the shared Servyi policy from servyi/lints (`.github/actions/lint-policy/action.yml`): clippy under its flag list, the servyi-lint driver, and `cargo doc` with `-D rustdoc::broken_intra_doc_links`.
-- Format: `cargo +nightly-2026-09-21 fmt -p servyi-runtime -p servyi-keyfile`. The crates are rustfmt-formatted; keep them so.
+- Format: `cargo +nightly-2026-09-21 fmt -p servyi-runtime`. The crate is rustfmt-formatted; keep it so.
 - Live tests: `cargo +nightly-2026-09-21 test -p servyi-runtime --test live -- --ignored`. They are skipped unless asked for: they ask the real provider. Inside a container they need `SERVYI_LLM_BASE` and `SERVYI_LLM_MODEL`, and hold no key (`runtime/live/main.rs`).
 - Engine measurements: `spike/kette-vm` — its own workspace, so that the repository's build, test and lint commands leave it out; see its README.
 
@@ -15,7 +15,6 @@ Use the toolchain CI pins, `nightly-2026-09-21`, for everything that is checked 
 
 - `docs/design.md` is the design and the specification. Read it before working on anything new.
 - `runtime/` is the crate `servyi-runtime`: the host of the design. Each module names the section it implements — `context.rs` (the messages, 2.5), `engine.rs` (the engine and the host functions, 2.1 and 2.6), `script.rs` (how a value leaves the script, 2.3), `llm.rs` (the LLM a thread asks, 2.2 and 2.9), `task.rs` (the loop of one thread, 3) — and `context_id.rs` holds `ContextId`, carried over from the earlier repository.
-- `keyfile/` is the crate `servyi-keyfile`: a key by the file URL of the file that holds it.
 - `spike/kette-vm/` holds the engine measurements the design cites, at the commit the design was written against.
 - The root holds the workspace: its manifest, the lock file, `clippy.toml`, this file, and CI.
 
@@ -46,8 +45,9 @@ This is the design in `docs/design.md`: a task's transitions are script function
 - **The LLM service runs on the host**, where it is permitted to see the keys. It is a crate of the `servex` workspace, [`servyi/servex`](https://github.com/servyi/servex); this repository only tests against it, by git dependency. Who runs outside starts it there, with its configuration as text and the keys in it as text:
   - outside, in a clone of that repository: `cargo build --release`, then
     `llm-service --listen 0.0.0.0:8787 --config '{"provider":"zai","url":"https://api.z.ai/api/coding/paas/v4","keys":["…","…"]}'`
-  - inside: the runtime's client with no key, its base URL `http://host.docker.internal:8787` (`SERVYI_LLM_BASE`, `SERVYI_LLM_MODEL`; no `SERVYI_LLM_KEY_FILE`). With several providers configured, the model names one as `zai/glm-5.3-flash`.
-- A program that can read a key file itself — on the host — is still given the file's `file:` URL and reads it (`servyi-keyfile`); the key is never an argument to *it*.
+  - inside: the runtime's client with no key, its base URL `http://host.docker.internal:8787` (`SERVYI_LLM_BASE`, `SERVYI_LLM_MODEL`). With several providers configured, the model names one as `zai/glm-5.3-flash`.
+- **The runtime has no way to get a key, and must never get one.** Its client takes an address and nothing else: no key file, no variable, no authorization of its own. Nothing in this repository reads a key file.
+- **Never hand a test a key file — not a dummy one.** A test of the client goes through the real service, started in front of a scripted provider (`runtime/tests/llm.rs`); the provider sees the service's key, and the client has none to leak. A test that reads a file is one fault away from reading a real one: a test given a dummy key file opened a real key's path under a fault branch (2026-12-08). The same goes for a fault branch: before running one, ask what a fault could make a test open.
 
 ## ContextId Rules
 

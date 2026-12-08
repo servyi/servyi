@@ -6,9 +6,8 @@ The design is [`docs/design.md`](docs/design.md): what is specified, what is ass
 
 | directory         | what it is                                                              |
 |-------------------|-------------------------------------------------------------------------|
-| `runtime/`        | the host — threads, contexts and states on the engine (`servyi-runtime`) |
-| `keyfile/`        | a key by the file URL of the file that holds it: never an argument (`servyi-keyfile`) |
-| `spike/kette-vm/` | the engine measurements behind the design — a workspace of its own      |
+| `runtime/`        | the host — threads, contexts and states on the engine (`servyi-runtime`). It holds no key: it asks an LLM service |
+| `spike/kette-vm/` | the engine measurements behind the design — a workspace of its own           |
 
 ## Status
 

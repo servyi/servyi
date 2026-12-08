@@ -6,11 +6,10 @@
 //! asked again when the provider rate-limits or the connection drops. [`Llm`]
 //! is what a thread sees, so that a test can answer from a script.
 //!
-//! The key is never an argument. Either the program is given the `file:` URL
-//! of the file that holds it and reads that file itself ([`read_key`]) — or
-//! it holds no key at all, because the endpoint it talks to needs none: an
-//! LLM service (`servyi-llm-service`) that runs where the key can be read
-//! and adds it on the way to the provider.
+//! The client holds no key and has no way to get one: there is no key file,
+//! no variable, no authorization of its own. The endpoint it talks to is an
+//! LLM service (`servyi-llm-service`, `servyi/servex`) that runs where the
+//! key can be read and adds it on the way to the provider.
 
 use std::fmt;
 use std::io::{BufRead, BufReader};
@@ -47,11 +46,8 @@ const RATE_LIMIT_BACKOFF_SECS: u64 = 5;
 /// The largest pause after rate limits.
 const RATE_LIMIT_MAX_SECS: u64 = 120;
 
-const HEADER_AUTHORIZATION: &str = "Authorization";
 const HEADER_ACCEPT: &str = "Accept";
 const MIME_EVENT_STREAM: &str = "text/event-stream";
-/// What goes before the key in the authorization header.
-const AUTHORIZATION_SCHEME: &str = "Bearer ";
 const URL_PATH_SEPARATOR: char = '/';
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 const SSE_DATA_PREFIX: &str = "data:";
@@ -66,7 +62,6 @@ const CTX_EXHAUSTED: &str = "the LLM stream did not complete after all retries";
 /// What the debug log calls the client and its fields.
 const DEBUG_CHAT: &str = "Chat";
 const DEBUG_URL: &str = "url";
-const DEBUG_KEY_FILE: &str = "key_file";
 const DEBUG_MODEL: &str = "model";
 /// A request carries one message: the thread's context with the prompt on top.
 const MESSAGES_PER_REQUEST: usize = 1;
@@ -76,9 +71,6 @@ const BACKOFF_GROWTH_FACTOR: u32 = 2;
 /// Where [`Chat`] sends its requests, and how long it waits.
 #[derive(Clone, Debug)]
 pub struct ChatConfig {
-    /// The `file:` URL of the file that holds the API key. `None` when the
-    /// endpoint needs no key: an LLM service holds it.
-    pub key_file: Option<String>,
     /// The OpenAI-compatible base URL: requests go to `<api_base>/chat/completions`.
     pub api_base: String,
     pub model: String,
@@ -95,11 +87,9 @@ pub struct ChatConfig {
 }
 
 impl ChatConfig {
-    /// An endpoint that needs no key and a model, with the waits
-    /// refactor-check uses.
+    /// The service's address and a model, with the waits refactor-check uses.
     pub fn new(api_base: &str, model: &str) -> Self {
         Self {
-            key_file: None,
             api_base: api_base.to_string(),
             model: model.to_string(),
             stream_timeout: Duration::from_millis(STREAM_TIMEOUT_MS),
@@ -109,34 +99,46 @@ impl ChatConfig {
             rate_limit_max: Duration::from_secs(RATE_LIMIT_MAX_SECS),
         }
     }
-
-    /// The same, with the key read from the file the `file:` URL `key_file`
-    /// names.
-    pub fn with_key_file(mut self, key_file: &str) -> Self {
-        self.key_file = Some(key_file.to_string());
-        self
-    }
 }
 
-/// The key in the file a `file:` URL names; and whether an error is the
-/// provider refusing to serve a key for now.
-pub use servyi_keyfile::{is_rate_limit, read as read_key};
+/// What providers say when a key is being used too much, in the words of the
+/// providers in use.
+const SIG_RATE_LIMIT: &str = "rate limit";
+const SIG_RATE_LIMIT_SLASH: &str = "rate_limit";
+const SIG_TOO_MANY_REQUESTS: &str = "too many requests";
+const SIG_HTTP_429: &str = "code: 429";
+const SIG_CODE_1302: &str = "code: 1302";
+const SIG_CODE_1305: &str = "code: 1305";
+
+/// Whether an error is the provider asking to wait: the key is being used
+/// too much. The service passes such a refusal on as it came, so these are
+/// still the words the client reads.
+fn is_rate_limit(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    [
+        SIG_RATE_LIMIT,
+        SIG_RATE_LIMIT_SLASH,
+        SIG_TOO_MANY_REQUESTS,
+        SIG_HTTP_429,
+        SIG_CODE_1302,
+        SIG_CODE_1305,
+    ]
+    .iter()
+    .any(|signature| lower.contains(signature))
+}
 
 /// A client of one OpenAI-compatible chat endpoint.
 pub struct Chat {
     agent: ureq::Agent,
-    /// `None` when the endpoint needs no key.
-    api_key: Option<String>,
     url: String,
     config: ChatConfig,
 }
 
 impl fmt::Debug for Chat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // the key itself is in none of them
+        // there is no key to keep out of it: the client has none
         f.debug_struct(DEBUG_CHAT)
             .field(DEBUG_URL, &self.url)
-            .field(DEBUG_KEY_FILE, &self.config.key_file)
             .field(DEBUG_MODEL, &self.config.model)
             .finish()
     }
@@ -248,39 +250,24 @@ enum Read {
 }
 
 impl Chat {
-    /// The client of `config`. A key is read here, and only here, from the
-    /// file [`ChatConfig::key_file`] names ([`read_key`]).
-    pub fn new(config: ChatConfig) -> Result<Self, String> {
-        let api_key = match &config.key_file {
-            Some(url) => Some(read_key(url)?),
-            None => None,
-        };
+    /// The client of `config`.
+    pub fn new(config: ChatConfig) -> Self {
         let base = config.api_base.trim().trim_end_matches(URL_PATH_SEPARATOR);
         let url = format!("{base}{CHAT_COMPLETIONS_PATH}");
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(SOCKET_WAKEUP)
             .build();
-        Ok(Self {
-            agent,
-            api_key,
-            url,
-            config,
-        })
+        Self { agent, url, config }
     }
 
     /// Open the stream of one request.
     fn open(&self, request: &Request<'_>) -> Result<Stream, String> {
-        let mut ask = self
+        // no authorization is set here: the service puts its own on
+        let ask = self
             .agent
             .post(&self.url)
             .set(HEADER_ACCEPT, MIME_EVENT_STREAM);
-        if let Some(key) = &self.api_key {
-            ask = ask.set(
-                HEADER_AUTHORIZATION,
-                &format!("{AUTHORIZATION_SCHEME}{key}"),
-            );
-        }
         match ask.send_json(request) {
             Ok(response) => Ok(Stream::new(response)),
             Err(ureq::Error::Status(code, response)) => {
@@ -443,5 +430,26 @@ pub fn request(context: &str, prompt: &str) -> String {
         prompt.to_string()
     } else {
         format!("{context}{SEPARATOR}{prompt}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rate_limit;
+
+    const RATE_LIMITED: [&str; 3] = [
+        "HTTP 429: too many requests",
+        "code: 1302",
+        "Rate_Limit hit",
+    ];
+    const A_BAD_KEY: &str = "http status 401: bad key";
+
+    #[test]
+    fn rate_limits_are_recognized_by_their_words() {
+        for reason in RATE_LIMITED {
+            assert!(is_rate_limit(reason), "{reason}");
+        }
+
+        assert!(!is_rate_limit(A_BAD_KEY));
     }
 }

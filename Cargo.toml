@@ -1,7 +1,7 @@
 [workspace]
 # `servyi`: the host of `docs/design.md` — threads, contexts and states on an
-# embeddable engine. A crate is a directory with its own manifest, listed here.
-members = ["keyfile", "runtime"]
+# embeddable engine.
+members = ["runtime"]
 
 # A workspace without a package at its root would resolve features the old
 # way, as one pool for every member; this keeps each crate's own.

@@ -138,9 +138,17 @@ one of its variants there; see M11.
 - The LLM is asked through the client refactor-check uses — an
   OpenAI-compatible `chat/completions` endpoint, answered as a stream,
   asked again on a rate limit — ported to `runtime/src/llm.rs` behind the
-  `Llm` trait, so that a test can answer from a script. **Specified.** The
-  key is never an argument: the program is given the `file:` URL of the
-  file that holds it and reads it itself — or it holds no key at all.
+  `Llm` trait, so that a test can answer from a script. **Specified.**
+  **The client holds no key and has no way to get one** — no key file, no
+  variable, no authorization of its own. It talks to the LLM service.
+  Said by a maintainer (2026-12-08), on seeing tests that still went for
+  a key: the tests use the LLM service; none accesses a key.
+  *It was not always so.* Until that day the client could be given the
+  `file:` URL of a key file, and eight of its nine tests gave it one —
+  a dummy — to see the header it produced. That path was removed whole,
+  with the crate that read the file. Every test of the client now goes
+  through the real service, in front of a scripted provider, and the
+  provider sees the service's key and nothing of the client's.
 - **Inside a container, the runtime holds no key.** **Specified.** A small
   service, `llm-service` (a crate of the `servex` workspace, `servyi/servex`), runs
   on the
@@ -154,11 +162,18 @@ one of its variants there; see M11.
   several, the request chooses one — in its model, as `zai/glm-5.3-flash`,
   the way the repository's own tooling names models — and the service
   strips the name before passing the model on. For a provider with several
-  keys, random keys are tried until one is found that is not rate-limited;
-  a key refused as invalid is set aside like a rate-limited one; a key
-  just refused for use is tried last for half a minute; and a refusal
-  reaches the client only when every key was refused. (Answered
-  2026-12-08, with the approval of `servyi/servex`#1.)
+  keys, the keys are tried in a random order, and what a refusal does
+  depends on what it says about the key, read from the provider's own
+  code in the body: a key refused as **invalid** (`401`, `403`) is set
+  aside for good, with an error logged; a **concurrency limit** (`1302`,
+  `1305`) is counted, and the key stays; a **limit over time or a budget
+  spent** (any other `429`) blocks the key — it moves to a second table,
+  and a flush every 60 s brings every blocked key back. A request that
+  finds every key blocked waits, looking every 200 ms whether the client
+  gave up. (Answered 2026-12-08, with the approval of `servyi/servex`#1;
+  `1302` was since measured as the code of a concurrency limit, M18. The
+  wording here first described an earlier handling of refused keys, which
+  the review of that pull request replaced.)
 - Every function of 2.6 is a host function as in M10. State shared by
   them — the messages, the views — lives in the host runtime's per-VM
   state.

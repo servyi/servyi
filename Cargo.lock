@@ -1143,14 +1143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "servyi-keyfile"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "url",
-]
-
-[[package]]
 name = "servyi-llm-service"
 version = "0.1.0"
 source = "git+https://github.com/servyi/servex?rev=6ef59d0bb42a273521490bafb0fbde3ac6bd533f#6ef59d0bb42a273521490bafb0fbde3ac6bd533f"
@@ -1171,12 +1163,10 @@ dependencies = [
  "mark_sweep",
  "serde",
  "serde_json",
- "servyi-keyfile",
  "servyi-llm-service",
  "tempfile",
  "tracing",
  "ureq",
- "url",
  "vm",
 ]
 

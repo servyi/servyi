@@ -13,7 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 ureq = { version = "2", features = ["json", "charset"] }
-servyi-keyfile = { path = "../keyfile" }
 
 [dev-dependencies]
 # The LLM service, in its own repository; a dev-dependency, for the tests
@@ -21,7 +20,6 @@ servyi-keyfile = { path = "../keyfile" }
 # squash-merged to main as.
 servyi-llm-service = { git = "https://github.com/servyi/servex", rev = "6ef59d0bb42a273521490bafb0fbde3ac6bd533f", features = ["test-support"] }
 tempfile = "3"
-url = "2"
 
 # The live tests — against the real provider, through the LLM service — are a
 # target of their own, outside `tests/`. They are skipped unless asked for, so

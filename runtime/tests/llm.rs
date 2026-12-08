@@ -1,5 +1,11 @@
-//! The LLM client against a local endpoint: what goes over the wire, and
+//! The LLM client against the LLM service: what reaches the provider, and
 //! what comes back off a stream.
+//!
+//! Every test here goes through the real service (`servyi-llm-service`),
+//! started in front of a provider that answers from a script. The client is
+//! given the service's address and nothing else: it holds no key. What the
+//! provider sees is the service's key — never an authorization of the
+//! client's, for it has none to send.
 //!
 //! The scenario literals below are test data; they are the one class the
 //! inline_literal policy exempts via allow.
@@ -10,11 +16,12 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use servyi_llm_service::{serve, Config, ProviderConfig, Service};
 use servyi_runtime::llm::{request, Chat, ChatConfig, Llm};
 
-/// How the mock endpoint answers one request.
+/// How the mock provider answers one request.
 #[derive(Clone)]
 enum Reply {
     /// A stream, server-sent events.
@@ -31,10 +38,19 @@ const SERVER_ERROR: &str = "HTTP/1.1 500 Internal Server Error";
 const SSE_HEADERS: &str = "Content-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 const JSON_HEADERS: &str = "Content-Type: application/json\r\nConnection: close\r\n\r\n";
 const AFTER_ALL_RETRIES: &str = "after all retries";
-const KEY: &str = "the-key";
-const KEY_FILE: &str = "the-key";
+/// The one key the service is started with: the provider sees it, the client
+/// never has it.
+const SERVICE_KEY: &str = "the-service-s-key";
+const SERVICE_PROVIDER: &str = "test";
+/// Where the scripted provider's endpoints sit, under its address.
+const PROVIDER_PATH: &str = "/v1";
 /// How long the mock waits for the rest of a request.
 const REQUEST_SILENCE: Duration = Duration::from_millis(300);
+/// How long the provider waits for a request that may not come: a client that
+/// gave up must not leave it — and the test with it — waiting for ever.
+const NO_REQUEST: Duration = Duration::from_secs(5);
+/// How often the provider looks for a connection while it waits.
+const LOOK_AGAIN: Duration = Duration::from_millis(5);
 
 /// One piece of content, as the provider streams it.
 fn piece(content: &str) -> String {
@@ -68,27 +84,32 @@ fn read_request(socket: &mut TcpStream) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// A file that holds a key, and its `file:` URL. The directory has to outlive
-/// the client that reads it.
-struct KeyFile {
-    _dir: tempfile::TempDir,
-    url: String,
-}
-
-impl KeyFile {
-    fn new(key: &str) -> Self {
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let file = dir.path().join(KEY_FILE);
-        // padded, as a key file on disk may be
-        std::fs::write(&file, format!(" {key}\n")).expect("the key file is written");
-        let url = url::Url::from_file_path(&file)
-            .expect("a path is a file URL")
-            .to_string();
-        Self { _dir: dir, url }
+/// The next connection on `listener`, blocking again — or `None` when none
+/// came for [`NO_REQUEST`].
+fn next_connection(listener: &TcpListener) -> Option<TcpStream> {
+    let give_up_at = Instant::now() + NO_REQUEST;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                // a connection taken from a nonblocking listener is nonblocking too
+                socket
+                    .set_nonblocking(false)
+                    .expect("a blocking connection");
+                return Some(socket);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= give_up_at {
+                    return None;
+                }
+                thread::sleep(LOOK_AGAIN);
+            }
+            Err(e) => panic!("a request: {e}"),
+        }
     }
 }
 
-/// A mock endpoint on a local port. It answers the `replies` in order and
+/// A client of the LLM service, and the scripted provider the service is
+/// started in front of. The provider answers the `replies` in order and
 /// returns, when joined, what it was asked.
 fn endpoint(
     replies: Vec<Reply>,
@@ -98,8 +119,13 @@ fn endpoint(
     let port = listener.local_addr().expect("the address").port();
     let server = thread::spawn(move || {
         let mut answered = Vec::new();
+        listener
+            .set_nonblocking(true)
+            .expect("a listener that can look without waiting");
         for reply in replies {
-            let (socket, _) = listener.accept().expect("a request");
+            let Some(socket) = next_connection(&listener) else {
+                break;
+            };
             // every connection on a thread of its own: a request sent again
             // while another is still being answered must not queue behind it
             answered.push(thread::spawn(move || {
@@ -125,16 +151,27 @@ fn endpoint(
             .map(|answer| answer.join().expect("the answer is complete"))
             .collect::<Vec<String>>()
     });
-    let key = KeyFile::new(KEY);
-    let mut config = ChatConfig::new(&format!("http://127.0.0.1:{port}/v1"), "the-model")
-        .with_key_file(&key.url);
+    // the real service, in front of the scripted provider, holding one key
+    let front = TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let address = format!("http://{}", front.local_addr().expect("an address"));
+    let held = Arc::new(
+        Service::new(Config::One(ProviderConfig {
+            provider: SERVICE_PROVIDER.to_string(),
+            url: format!("http://127.0.0.1:{port}{PROVIDER_PATH}"),
+            keys: vec![SERVICE_KEY.to_string()],
+        }))
+        .expect("the service is built"),
+    );
+    let _front = thread::spawn(move || serve(front, held));
+
+    // the client gets the service's address, and nothing else
+    let mut config = ChatConfig::new(&address, "the-model");
     config.retry_pause = Duration::from_millis(1);
     config.rate_limit_backoff = Duration::from_millis(1);
     config.rate_limit_max = Duration::from_millis(2);
     config.stream_timeout = Duration::from_secs(5);
     tune(&mut config);
-    let chat = Chat::new(config).expect("a client");
-    (chat, server)
+    (Chat::new(config), server)
 }
 
 /// The JSON body of a request.
@@ -156,10 +193,9 @@ fn a_reply_is_read_off_the_stream() {
     assert_eq!(asked.len(), 1);
     let request = &asked[0];
     assert!(request.contains("POST /v1/chat/completions"), "{request}");
-    assert!(
-        request.contains("Authorization: Bearer the-key"),
-        "{request}"
-    );
+    // the service's key: the client sent no authorization, for it has none
+    let expected = format!("Authorization: Bearer {SERVICE_KEY}");
+    assert!(request.contains(&expected), "{request}");
     let body = body(request);
     assert_eq!(body["model"], "the-model");
     assert_eq!(body["stream"], true);
@@ -247,39 +283,35 @@ fn the_request_is_the_context_then_the_prompt() {
 #[test]
 fn the_client_talks_to_an_llm_service_and_holds_no_key() {
     use servyi_llm_service::mock::{Provider, Reply};
-    use servyi_llm_service::{serve, Config, ProviderConfig, Service};
 
-    const PROVIDER_PATH: &str = "/v4";
-    const REAL_KEY: &str = "the-real-key";
-    const OK: u16 = 200;
+    const STAND_IN_PATH: &str = "/v4";
+    const ANSWERED: u16 = 200;
 
     // the real LLM's stand-in, behind the service that holds the key
-    let provider = Provider::new(PROVIDER_PATH, vec![Reply::AtOnce(OK, hello_stream())]);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let provider = Provider::new(STAND_IN_PATH, vec![Reply::AtOnce(ANSWERED, hello_stream())]);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
     let service = format!("http://{}", listener.local_addr().expect("an address"));
     let held = Arc::new(
         Service::new(Config::One(ProviderConfig {
-            provider: "test".to_string(),
+            provider: SERVICE_PROVIDER.to_string(),
             url: provider.base().to_string(),
-            keys: vec![REAL_KEY.to_string()],
+            keys: vec![SERVICE_KEY.to_string()],
         }))
         .expect("the service is built"),
     );
     let _server = thread::spawn(move || serve(listener, held));
 
-    // no key file: nothing to read, nothing to leak
+    // the client gets an address: there is no key to give it
     let mut config = ChatConfig::new(&service, "the-model");
     config.stream_timeout = Duration::from_secs(5);
-    let chat = Chat::new(config).expect("a client without a key");
+    let chat = Chat::new(config);
 
     assert_eq!(chat.ask("the question").expect("a reply"), "Hello");
     let asked = provider.asked();
     assert_eq!(asked.len(), 1);
-    // the provider saw the service's key, not the client's absence of one
-    assert_eq!(
-        asked[0].authorization.as_deref(),
-        Some("Bearer the-real-key")
-    );
+    // the provider saw the service's key, and only that
+    let expected = format!("Bearer {SERVICE_KEY}");
+    assert_eq!(asked[0].authorization.as_deref(), Some(expected.as_str()));
     assert_eq!(asked[0].path, "/v4/chat/completions");
     assert!(asked[0].body.contains("the question"), "{}", asked[0].body);
 }

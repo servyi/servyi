@@ -1,14 +1,12 @@
-//! Against the real provider. Skipped unless asked for, and it needs two
-//! variables, and a third where the key can be read:
+//! Against the real provider, through the LLM service. Skipped unless asked
+//! for, and it needs two variables:
 //!
 //! ```text
-//! SERVYI_LLM_BASE      the OpenAI-compatible base URL
+//! SERVYI_LLM_BASE      the base URL of the LLM service
 //! SERVYI_LLM_MODEL     the model
-//! SERVYI_LLM_KEY_FILE  the file URL of the file that holds the API key — never the key.
-//!                      Left out when the base URL is an LLM service's: it holds the key
 //! ```
 //!
-//! Inside a container the base URL is the service's, and there is no key here at all:
+//! The client holds no key: the service does. Inside a container:
 //!
 //! ```text
 //! SERVYI_LLM_BASE=http://host.docker.internal:8787 SERVYI_LLM_MODEL=glm-5.3-flash \
@@ -29,7 +27,6 @@ use servyi_runtime::engine::Engine;
 use servyi_runtime::llm::{Chat, ChatConfig, Llm};
 use servyi_runtime::task::Runner;
 
-const KEY_FILE: &str = "SERVYI_LLM_KEY_FILE";
 const BASE: &str = "SERVYI_LLM_BASE";
 const MODEL: &str = "SERVYI_LLM_MODEL";
 const SUMS: [(u32, u32); 2] = [(2, 3), (17, 25)];
@@ -38,19 +35,14 @@ const SUMS: [(u32, u32); 2] = [(2, 3), (17, 25)];
 fn provider() -> Option<Chat> {
     let base = std::env::var(BASE).ok()?;
     let model = std::env::var(MODEL).ok()?;
-    // a key file when one is named; none when the endpoint is an LLM service
-    let config = match std::env::var(KEY_FILE) {
-        Ok(key_file) => ChatConfig::new(&base, &model).with_key_file(&key_file),
-        Err(_) => ChatConfig::new(&base, &model),
-    };
-    Some(Chat::new(config).expect("the client is built"))
+    Some(Chat::new(ChatConfig::new(&base, &model)))
 }
 
 #[test]
 #[ignore = "asks the real provider; see the module documentation"]
 fn the_provider_answers() {
     let Some(chat) = provider() else {
-        eprintln!("skipped: {KEY_FILE}, {BASE} and {MODEL} name the provider");
+        eprintln!("skipped: {BASE} and {MODEL} name the service");
         return;
     };
     let started = std::time::Instant::now();
@@ -65,7 +57,7 @@ fn the_provider_answers() {
 #[ignore = "asks the real provider; see the module documentation"]
 fn the_provider_adds_numbers() {
     let Some(chat) = provider() else {
-        eprintln!("skipped: {KEY_FILE}, {BASE} and {MODEL} name the provider");
+        eprintln!("skipped: {BASE} and {MODEL} name the service");
         return;
     };
     let llm: Arc<dyn Llm> = Arc::new(chat);
@@ -96,7 +88,7 @@ var TRANSITIONS = {
 ";
 
 /// The provider's client, keeping what it was asked, how long each ask took,
-/// and what came back — the texts, never the key.
+/// and what came back.
 struct Timed {
     client: Chat,
     asks: Arc<Mutex<Vec<(Duration, String)>>>,
@@ -136,7 +128,7 @@ fn runner(llm: Arc<dyn Llm>, code: &str, dir: &std::path::Path) -> Runner {
 #[ignore = "asks the real provider; see the module documentation"]
 fn a_thread_runs_on_the_real_provider() {
     let Some(chat) = provider() else {
-        eprintln!("skipped: {KEY_FILE}, {BASE} and {MODEL} name the provider");
+        eprintln!("skipped: {BASE} and {MODEL} name the service");
         return;
     };
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -159,7 +151,7 @@ fn a_thread_runs_on_the_real_provider() {
 #[ignore = "asks the real provider; see the module documentation"]
 fn the_real_provider_repairs_a_state() {
     let Some(chat) = provider() else {
-        eprintln!("skipped: {KEY_FILE}, {BASE} and {MODEL} name the provider");
+        eprintln!("skipped: {BASE} and {MODEL} name the service");
         return;
     };
     let dir = tempfile::tempdir().expect("a temporary directory");
