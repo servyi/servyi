@@ -1,0 +1,74 @@
+# Agents
+
+## Commands
+
+Use the toolchain CI pins, `nightly-2026-09-21`, for everything that is checked there.
+
+- Build: `cargo +nightly-2026-09-21 build --workspace`
+- Test: `cargo +nightly-2026-09-21 test --workspace`
+- Lint: CI runs the shared Servyi policy from servyi/lints (`.github/actions/lint-policy/action.yml`): clippy under its flag list, the servyi-lint driver, and `cargo doc` with `-D rustdoc::broken_intra_doc_links`.
+- Format: `cargo +nightly-2026-09-21 fmt -p servyi-runtime -p servyi-keyfile`. The crates are rustfmt-formatted; keep them so.
+- Live tests: `cargo +nightly-2026-09-21 test -p servyi-runtime --test live -- --ignored`. They are skipped unless asked for: they ask the real provider. Inside a container they need `SERVYI_LLM_BASE` and `SERVYI_LLM_MODEL`, and hold no key (`runtime/live/main.rs`).
+- Engine measurements: `spike/kette-vm` — its own workspace, so that the repository's build, test and lint commands leave it out; see its README.
+
+## Layout
+
+- `docs/design.md` is the design and the specification. Read it before working on anything new.
+- `runtime/` is the crate `servyi-runtime`: the host of the design. Each module names the section it implements — `context.rs` (the messages, 2.5), `engine.rs` (the engine and the host functions, 2.1 and 2.6), `script.rs` (how a value leaves the script, 2.3), `llm.rs` (the LLM a thread asks, 2.2 and 2.9), `task.rs` (the loop of one thread, 3) — and `context_id.rs` holds `ContextId`, carried over from the earlier repository.
+- `keyfile/` is the crate `servyi-keyfile`: a key by the file URL of the file that holds it.
+- `spike/kette-vm/` holds the engine measurements the design cites, at the commit the design was written against.
+- The root holds the workspace: its manifest, the lock file, `clippy.toml`, this file, and CI.
+
+## Direction
+
+This is the design in `docs/design.md`: a task's transitions are script functions and its state is a script object, running in an embeddable engine (KetteVM/OVM) and driven by a Rust thread. The agent's code lives in `agent/code.ts`, and the whole agent — its code and its memory — is a git repository.
+
+- The design doc keeps three kinds of statement apart: **specified**, *assumed*, and **[Qn]** open. Never resolve an open question or an assumption by guessing. Ask, then record the answer in the doc.
+- The design doc marks each engine fact as read from its source or as measured by `spike/kette-vm/`, both at commit `c856ff7`, and each fact about the real provider as measured. Do not present a fact as measured unless a test or the spike measures it.
+- This repository is the new direction alone. The two-piece Rust checkpointing/handle library it replaces is not here: it stays in `servyi/states`, the record of the earlier direction. Do not port from it.
+
+## Working rules for the design
+
+- Design decisions belong to the maintainers. Implement what is specified; for what is only assumed or open, ask first.
+- Facts about the engine come from its documentation, its source, or a measurement, never from assumption. If a claim about the engine is needed and none of these is at hand, say so.
+- The state object is plain data: it has to survive a JSON round trip unchanged.
+- Runtime soundness checks belong to the engine. Do not reimplement them here.
+- **Every thread of an engine has the same global object** (design, M19). A transition defined on it reaches every thread at once — and whatever a thread keeps in a global is every thread's to overwrite.
+- **A value leaves the script by name.** The host reads a property with `Object::get_property` under a handle scope and roots the result at once. Never promote the word that `eval` or `execute` returns with `from_value_unchecked`; such a word is read only as a small integer (design, M12). What is one thread's — its state, the report the host reads back — is to be held by the Rust thread as a handle and passed to the script, not put on the global.
+- **Not fixed yet:** the runtime keeps a thread's state, the report and its context id in globals (`globalThis.state`, `__host`, `CTX_ID`). Until that is fixed, never run two threads at once on one engine, and never write a test that does: they would overwrite each other's (design, 3, "A defect").
+- **Register every native before the first `attach()`.** Afterwards the VM is shared and `register_native` panics.
+- **One engine per case in a survey.** Snippets sharing an engine inherit each other's top-level `const` and `class` names, and fail for that reason alone (design, M7).
+- No claim without evidence. Report what was run (compiler output, test, measurement), and do not call something verified that was only reasoned about.
+
+## Key Rules
+
+- **Inside a container, hold no key at all.** The key files live under `/fuse`, a mount called `gatekeeper`: a read is granted, denied, or held open without end — none of it is a bug to work around. Never try to read one here, and never put a key on a command line, in a variable, in a log, or in anything handed to an agent.
+- **The LLM service runs on the host**, where it is permitted to see the keys. It is a crate of the `servex` workspace, [`servyi/servex`](https://github.com/servyi/servex); this repository only tests against it, by git dependency. Who runs outside starts it there, with its configuration as text and the keys in it as text:
+  - outside, in a clone of that repository: `cargo build --release`, then
+    `llm-service --listen 0.0.0.0:8787 --config '{"provider":"zai","url":"https://api.z.ai/api/coding/paas/v4","keys":["…","…"]}'`
+  - inside: the runtime's client with no key, its base URL `http://host.docker.internal:8787` (`SERVYI_LLM_BASE`, `SERVYI_LLM_MODEL`; no `SERVYI_LLM_KEY_FILE`). With several providers configured, the model names one as `zai/glm-5.3-flash`.
+- A program that can read a key file itself — on the host — is still given the file's `file:` URL and reads it (`servyi-keyfile`); the key is never an argument to *it*.
+
+## ContextId Rules
+
+- **`ContextId` Clone is illegal.** Cloning resets `child_counter`, producing duplicate child IDs. There is no `Clone` impl and there must never be one.
+- The `ContextId` `Display` output is the dotted name (e.g., `1.2.3`), not the raw `u64` id.
+- Context ids come from one counter for the whole process, so threads of tests that run in parallel never share a name.
+
+## Live tests
+
+- The live tests are a test target of their own at `runtime/live/main.rs`, not under `runtime/tests/`. They are skipped unless asked for and need the real provider, so they cannot fail in CI — and the negative-control gate, which rules on everything under a crate's `tests/` and `src/`, requires every changed test to fail on a fault branch. Outside those directories a file is the gate's "review-covered".
+- They are still tests, and a change to them is still reviewed by a human. Say in the PR body when the live tests changed, and what was run by hand.
+
+## PRs and the negative-control gate
+
+- Every test a PR touches must fail on a fault branch the PR declares, in its body, under `Negative Control:`. Each fault branch is the PR's head plus a fault in production code only: no test region may differ from the head's.
+- **Write the body before pushing a changed head.** The gate reads the declared branches from the push event, so a body edited after the push is not seen until the next push.
+- Commit before making fault branches: a fault branch is built from the committed head, and an uncommitted change would end up inside the branches instead. `/tmp` scripts come and go; the rule stays.
+- The gate has half an hour, and every declared branch is built and run in it: count the branches accordingly.
+
+## Code Quality
+
+- Never bypass compiler warnings with `#[allow(...)]` or similar suppression attributes.
+- No code duplication. Use good abstractions and put common code into logically self-contained submodules.
+- Tests must never document or assert known buggy behavior. If a test reveals a bug, fix the code rather than encoding the buggy behavior as an expected result.
