@@ -84,26 +84,24 @@ fn read_request(socket: &mut TcpStream) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The next connection on `listener`, blocking again — or `None` when none
-/// came for [`NO_REQUEST`].
-fn next_connection(listener: &TcpListener) -> Option<TcpStream> {
+/// The next connection on `listener`, blocking again. `Ok(None)` when none
+/// came for [`NO_REQUEST`]; the listener's own failure is the error.
+fn next_connection(listener: &TcpListener) -> std::io::Result<Option<TcpStream>> {
     let give_up_at = Instant::now() + NO_REQUEST;
     loop {
         match listener.accept() {
             Ok((socket, _)) => {
                 // a connection taken from a nonblocking listener is nonblocking too
-                socket
-                    .set_nonblocking(false)
-                    .expect("a blocking connection");
-                return Some(socket);
+                socket.set_nonblocking(false)?;
+                return Ok(Some(socket));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= give_up_at {
-                    return None;
+                    return Ok(None);
                 }
                 thread::sleep(LOOK_AGAIN);
             }
-            Err(e) => panic!("a request: {e}"),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -123,7 +121,8 @@ fn endpoint(
             .set_nonblocking(true)
             .expect("a listener that can look without waiting");
         for reply in replies {
-            let Some(socket) = next_connection(&listener) else {
+            let next = next_connection(&listener).expect("the provider's listener");
+            let Some(socket) = next else {
                 break;
             };
             // every connection on a thread of its own: a request sent again
