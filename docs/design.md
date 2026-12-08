@@ -1,0 +1,669 @@
+# Design: script-encoded transitions, script-object states
+
+Status: proposal. Everything here is one of three kinds of statement:
+
+- **Specified** — decided by the maintainers.
+- *Assumed* — my reading of a gap; confirm or correct.
+- **[Qn]** — open question; see [Open questions](#open-questions).
+
+## 1. Goal
+
+Replace the Rust checkpointing/handle library with a design in which the
+*transitions* of a task are script functions and its *state* is a script
+object. The script can be replaced while the system runs. This is the
+direction agreed by the maintainers; the two-piece Rust design (PRs #21
+and #23, issue #19) is dropped.
+
+Non-goal: implementing runtime type checks ourselves. They come from the
+embeddable engine.
+
+## 2. Pieces
+
+| Piece | Where | Role |
+|---|---|---|
+| Engine | embedded (KetteVM) | runs the script; several JS threads over **one shared heap** |
+| The code | one shared TypeScript source | declares the `State` types and the `TRANSITIONS` table |
+| Rust task threads | host | one per task; each owns one state object and drives it in a loop |
+| Context store | host | the messages, and what each thread may see of them |
+| Subtasks and results | host | child threads; a child's result goes to the thread that spawned it |
+| Persistence | host | `states/<contextid>.json`, guarded by a store/restore check |
+| LLM | external | answers transition prompts; repairs states and code |
+
+### 2.1 Engine
+
+**Specified.** The engine is KetteVM
+(<https://github.com/TriedAngle/KetteVM>): embeddable, several JS
+threads over **one shared heap**. It currently supports only plain JS:
+there are no casts, so there is nothing yet for runtime checks to
+check.
+
+The runtime checks that make script code sound (at casts and other
+places that could introduce unsoundness) are the engine's job, not ours.
+
+**Read from the engine's source**, at commit `c856ff7` (2026-12-03).
+
+| Fact | Where |
+|---|---|
+| A `VM` is an `Arc<SharedVM>`. `SharedVM` owns one `GlobalHeap` and the registry of live thread states ("id allocation, and the per-OS-thread attach cache"). One heap, a state per thread. | `vm_core/src/lib.rs` (`SharedVM`, `VM`) |
+| A Rust thread takes part with `vm.attach()`, which returns a `Thread`. Code runs through `Thread::execute(callable, args, runtime)` or `Thread::eval(source)`. | `vm_core/src/lib.rs` (`attach`, `Thread`) |
+| A guest platform thread is a real OS thread running on a clone of the same `VM`. | `vm_core/src/threading.rs` (`thread_start`) |
+| The script sees `thread` and `atomic` primitives: platform and virtual threads with start, join, park, unpark, interrupt, sleep and yield; atomic `i64` and reference cells. | `vm_core/src/threading.rs` |
+| The GC is a moving GC with safepoints. Its rendezvous knows three kinds of mutator: linked, host-blocked ("it must not touch the heap") and detached. `stop_the_world` runs its work only once all are stopped. | `collectors/heap_utils/src/sync.rs`; the engine's `AGENTS.md` |
+| The JS front end parses `SourceType::script()`: plain JavaScript. TypeScript syntax is a syntax error. | `js/js_compiler/src/lib.rs` (`compile_js`) |
+| `JSON.parse` and `JSON.stringify` are built in. | `vm_core/src/json/mod.rs` |
+| A `Value` — what `Thread::eval` and `Thread::execute` return — is a bare word. Of it the source says: "there is no safe way to promote it back into a `Tagged` — a pointer word is only guaranteed valid directly after a load under a `&Heap` borrow". | `vm_core/src/value.rs` (`Value`) |
+| `Object::get_property` is `[[Get]]`. It returns a `Tagged` anchored to the heap borrow it ran under; the engine's own call sites root that value at once with `scope.handle(..)` and then use the heap again. | `vm_core/src/access.rs` (`get_property`); `vm_core/src/errors.rs`, `vm_core/src/objects/descriptor.rs` |
+| An `Err` from a VM operation is the marker `Thrown`: "the exception value itself lives in the thread's rooted pending-exception register, not in this marker". `take_pending_exception_tagged(heap)` reads that register, anchored to the borrow. `ScriptError`'s text for a thrown guest exception is `uncaught exception`. | `vm_core/src/lib.rs` (`Thrown`, `take_pending_exception_tagged`, `Display for ScriptError`); `vm_core/src/errors.rs` |
+| `register_native` needs the VM to be unshared (`Arc::get_mut`, else it panics with "cannot register natives on a shared VM"), and an attached thread's state holds a clone of the `VM`. | `vm_core/src/lib.rs` (`register_native`, `attach_with_state`) |
+| `VM::attach()` looks the calling **OS thread's** cached state up and reuses it; only without one does it make a new `ThreadState`. A state stays in the registry until removed. Engine thread ids come from a counter (`fetch_add(1)`), so they never repeat. | `vm_core/src/lib.rs` (`attach`); `vm_core/src/threading.rs` (`ThreadRegistry`) |
+| A dropped `Thread` takes its local heap with it, and a dropped local heap detaches from the safepoint. Only a `Thread` that is still held counts as a mutator. | `collectors/mark_sweep/src/heap.rs` (`Drop for MarkSweepLocal`) |
+| The engine has three string representations — dense, UTF-8 and external. `StringRef::try_from` reads any of them. | `vm_core/src/objects/string.rs` (`StringRef`) |
+| The global object is not a thread's. It is one of a **realm's** "per-language roots: the global object, object/array prototypes, literal maps, and primitive trait objects"; a `ThreadState` holds handles, a stack, registers and an id — no realm. | `vm_core/src/realm.rs` (`Realm`); `vm_core/src/lib.rs` (`ThreadState`) |
+| Code can be compiled without being run: `Compiler::compile(vm, source, mode, source_info)` parses and lowers to a `Program`, or reports a `FrontendError`. `Thread::eval` is that, then `run_program(program, runtime)`; its failures are `ScriptError::{Parse, Compile, Vm}`. | `vm_core/src/lib.rs` (`Compiler`, `Thread::eval`, `run_program`, `ScriptError`) |
+
+**Specified.** "OVM" is the community name for this VM, which supports
+two front ends, Kette and JS. That agrees with the source: the `vm`
+crate pairs a `JSRuntime` with a `JavascriptCompiler` and a
+`KetteRuntime` with a `KetteCompiler` (`vm/src/lib.rs`).
+
+**Measured**, by the spike in `spike/kette-vm/`, against the same commit.
+E1–E5, E7, E9 and E10 also pass in a build that collects on every
+allocation (`--features vm/stress-minor-gc`). E11 does not pass in every
+one of its variants there; see M11.
+
+| # | Measurement | Experiment |
+|---|---|---|
+| M1 | Two OS threads attach to one VM. An object one thread created is read and changed by the other, and the first thread reads the change back. | E1 |
+| M2 | The host holds a state as a handle, taken by reading a global by name (M12). Five full collections, forced by another thread while the owner waited in `enter_syscall`, left the handle valid: the state was stepped from 7 to 12 and read back through the same handle each time. | E2 |
+| M3 | A thread that is attached but idle in host code **outside** `enter_syscall` stalls garbage collection for the whole VM. Another thread's explicit collection did not complete within 8 s — and neither did plain allocation, once a collection fell due. | E6, E8 |
+| M4 | A child's result reaches its parent as a reference into the shared heap, by the mechanism in 2.4. It survived two full collections after the child's thread had ended, and two names still denote one object. An engine `Handle` itself cannot be put in a channel: the program that would does not compile. | E3; the `compile_fail` doctest |
+| M5 | Code was replaced while a thread waited at a safepoint. A function looked up after the swap runs the new code; a function **handle taken before** the swap still runs the old code. Source with a syntax error is reported as an error. | E5 |
+| M6 | The round trip and the mismatch report, on an object holding a function, an `undefined` array element and `NaN`:<br>`.f: in original object <function> in restored object <missing>`<br>`.items[1]: in original object undefined in restored object null`<br>`.tmp: in original object NaN in restored object null` | E4 |
+| M7 | The JS front end accepts 38 of the 65 constructs probed, each in an engine of its own. **Accepted:** `var` and functions, `let`/`const`, arrow functions, `for..in`, **destructuring**, rest and default parameters, shorthand methods, computed properties, `class`, **`class extends` with `super`**, the JSON round trip, `Array.prototype.map`, `reduce`, `join`, `indexOf`, `push`, `pop` and `sort`, `Array.isArray`, `parseInt`, `Number`, `String(x)`, `isNaN`, `Number.prototype.toFixed`, `Math`, `throw` with `try..catch`, an `Error`'s `message`, `typeof`, `instanceof`, `hasOwnProperty`, `Object.getPrototypeOf`, `Function.prototype.call` and `apply`, a closure, `Date`, `console.log`, `print`; on strings only `+`, `.length` and access by index. **Rejected as syntax:** template literals, `for..of`, spread in array literals, generators, optional chaining, nullish coalescing, regular expression literals. **Failing at run time:** `Map`, `Set`, `Object.keys`, `Object.assign`, `Array.prototype.filter`; **no `String.prototype` method at all** (`indexOf`, `includes`, `startsWith`, `slice`, `substring`, `charAt`, `charCodeAt`, `toUpperCase`, `trim`, `split`, `replace` and `repeat` were probed) and no `String.fromCharCode`; `Promise` and `async`/`await` parse but are not provided.<br>*Correction.* An earlier run of E7 listed destructuring and `class extends` as failing. That run put every snippet into one engine, where an earlier snippet's top-level `const` made a later snippet's `var` throw. With one engine per snippet both are accepted. | E7 |
+| M8 | The argument window a host hands to `Thread::execute` starts with the receiver; the parameters follow it. | E2–E5; the engine's `interpreter/src/slow.rs` |
+| M9 | The review's proposal: a newtype around `Handle`, marked `Send`, carries a handle over a Rust channel. With the handshake that keeps the sender's scope open until the receiver has rooted a copy, the receiver read the slot after a full collection had run in between and stored the reference; the object survived the sender's exit and another collection. | E9 |
+| M10 | A host function is a plain function pointer, installed on the global object at setup. Its state lives in a runtime's per-VM state, fetched back through `HostCtx::runtime`. A string went in and a string built by the host came back; the host counted the calls. | E10 |
+| M11 | A thread waited, while another ran 30 rounds of allocating script, of explicit collections, or of both. Three ways of waiting — one `enter_syscall` around the wait, `park_for_collection` entered again and again, or plain sleeping between slices of `enter_syscall` — and two kinds of worker: one that enters `enter_syscall` between its rounds, and one that runs back to back. **Default build:** all pass. **Collecting on every allocation:** the worker that enters `enter_syscall` between rounds passes with the first two ways of waiting; every variant with the back-to-back worker stalls, and so does the sliced wait with an allocating worker. | E11a–c, `-slices`, `-parks`, `e11f-*`, `e11g-*` |
+| M12 | A value leaves the script **by name**. The host reads a global with `Object::get_property` and roots the result at once. The state of E2, the functions of E5 and the objects of E9 were all taken that way, in the default build and in the build that collects on every allocation. The spike holds no `unsafe` outside E9's `Send` newtype. An earlier version of these experiments promoted the word `eval` returns with `from_value_unchecked`, under a comment calling that "the condition the engine documents"; the engine documents no such condition (2.1). | E2, E5, E9 |
+| M13 | `delete(x)` is the unary operator, not a call. With a function installed as `globalThis.delete`, `globalThis.delete()` called it, while `delete('a')` returned a boolean and did not enter it. No host function can be reached under that name by a plain call. | E7 |
+| M14 | The host's shim runs on the engine: `try` with `catch`, `Array.isArray`, `Object.getPrototypeOf`, `delete state.f`, and a JSON round trip inside a running loop. | `runtime/tests/loop.rs` — the runtime crate's tests, not the spike |
+| M15 | A string literal the host builds for the script — with the escapes `\n`, `\t`, `\\`, `\'`, `\u0001` and `\u2028` — is read back exactly; text outside Latin-1 included. | `runtime/tests/loop.rs`, `context_api.rs` — as M14 |
+| M16 | Against the real provider (Z.AI, `glm-5.3-flash`), inside the container and holding no key — through the LLM service on the host (`runtime/live/main.rs`, run by hand): the client got `pong` and two sums; a thread ran the whole loop, the transition's prompt, the reply `[2, 3, 5]` as its first message, the next transition returning it. **A recovery on the real model, twice:** the state named a transition the code did not have; asked to repair, the model both times *defined the missing transition* — `TRANSITIONS.nope = function (s) { return s; }`, after looking for an "equivalent" one to alias among names it guessed — rather than point the state at the one that exists (`use`). The thread then ran `nope`, got its state back, and that was its Result: the fault was gone, the thread finished (I7), its data intact. It took 36 s and 106 s. An earlier reading of this run as unexplained was wrong: the log had not been captured, and a key order that looked new was the test's printer sorting. | `runtime/live/main.rs` |
+| M17 | The LLM service, against a scripted provider (`llm-service/tests/service.rs`): a request reaches the provider with the service's key in place of whatever the client sent, path, body and content type as they came; the provider's refusal comes back as it is (`429` with its body); a provider that cannot be reached is `502`; `GET /health` answers without asking. **A reply is passed on as it arrives**: the provider held the second part of a reply back until the test had read the first, and the first arrived on its own. **A provider is chosen by the model**: with two configured, `other/its-own-model` reached the second as `its-own-model`, and a name that is nobody's was refused with a list of the providers. **Random keys**: with one key rate-limited and the other not, whichever was tried first, the client got the reply and never the refusal; with every key refused the refusal came on after each had been tried once; a key just refused for use was not the first one tried again. **The command itself** (`tests/binary.rs`), started with its configuration as text: it came up, answered, and its output held no key. And the runtime's client, with no key, talked through it (`runtime/tests/llm.rs`). *Rejected on the way:* a server library with an output buffer of its own (`tiny_http` 0.12) was measured holding a reply back — headers included — until its whole body was there. | `llm-service/src/http.rs`; the tests named |
+| M18 | Through the LLM service on the host, from inside the container and holding no key (run by hand, 2026-12-08): **twelve small requests at once** were answered 8 and 9 times over two bursts, and refused 4 and 3 times — each refusal the provider's `1302`, "rate limit reached for requests", back within 0.3–1.0 s; every answered request was complete within 1.6 s. So `1302` is what the provider says when too much is asked at once, and a thread that meets it gets the refusal at once: it has to ask again later, as the runtime's client does with its backoff. A reply streamed through whole — reasoning deltas, `finish_reason`, usage, the end marker. The provider's refusal of a model it does not have (`1211`) came back as it was. | run by hand against `servyi/servex` |
+| M19 | **Every thread of an engine has the same global object.** Two threads attached to one engine of the runtime (engine ids 1 and 2). The first set `globalThis.state` and defined a transition in `TRANSITIONS`; the second read that global and found the transition, `typeof` it `function`. Then the second set `globalThis.state` to its own — and the first read the second's value. So a transition defined in place reaches every thread at once, with no recompile; and what the runtime keeps in a global as one thread's own — its state, the report the host reads, its context id — is in fact every thread's. No test runs two threads at once on one engine, so none has met it. A first probe of this read an object through a reader of strings and was discarded. | run by hand: a throwaway test in the runtime crate, removed after the run |
+
+**What this means for the design.**
+
+- The TypeScript source cannot be handed to the engine as it is. It is
+  compiled in two steps: type-erased to JavaScript for the engine, and
+  checked against its own declarations, which are the specification.
+  *Assumed:* the second step is a TypeScript checker outside the
+  engine, and it is what "compiles" means in 2.7.
+- The JavaScript has to stay inside what the front end accepts (M7).
+  Type-erasure alone leaves template literals, `for..of`, optional
+  chaining and the rest in place; the engine provides no `Map`, `Set` or
+  `Promise`; and a script has no method on a piece of text — it can
+  join strings with `+`, read `.length` and index by position. So either
+  the first step also lowers the
+  code to that subset, or the engine grows.
+  **Specified.** The subset is known and will be extended later; until
+  then the type-erased code stays within it.
+- A value crosses from the script to the host **by name** (M12). The
+  script leaves it in a global — the outcome of a transition (2.2), the
+  state — and the host reads that global with a property read under a
+  scope. What `eval` and `execute` return is read only as a small
+  integer. *Assumed* at first: one such global per thread. **Refuted**
+  (M19): every thread of an engine has the same global object. What is one
+  thread's is held by its Rust thread as a handle and passed to the script
+  as an argument; a report leaves the script by name on an object of that
+  thread's, not on the global.
+- Every host function is registered before the first thread attaches;
+  none can be added afterwards. So `recompile()` (2.7) changes code,
+  never the set of host functions.
+- A host function cannot be called as `delete(..)` (M13). **Specified.**
+  The function is called `forget` in script.
+- A state is a rooted handle, and a handle belongs to one thread: it
+  is rooted only through that thread's handle scope, and a bare one is
+  not `Send` (M4). Each thread keeps its own state as a handle (2.3). A
+  handle can still travel — wrapped in a newtype that is `Send`, with
+  the sender keeping its scope open until the receiver has rooted a copy
+  (M9); that is how a result reaches its parent (2.4).
+- **A thread that holds a `Thread` and is not running script must be
+  inside `enter_syscall`** (M3). Any other wait in host code — an LLM
+  call, a channel, a sleep — stalls every collection and then every
+  allocation in the VM. So a waiting thread keeps entering GC safepoints:
+  here the wait itself is one, in a single `enter_syscall` or in slices
+  that each end in one (M11).
+- The LLM is asked through the client refactor-check uses — an
+  OpenAI-compatible `chat/completions` endpoint, answered as a stream,
+  asked again on a rate limit — ported to `runtime/src/llm.rs` behind the
+  `Llm` trait, so that a test can answer from a script. **Specified.** The
+  key is never an argument: the program is given the `file:` URL of the
+  file that holds it and reads it itself — or it holds no key at all.
+- **Inside a container, the runtime holds no key.** **Specified.** A small
+  service, `llm-service` (a crate of the `servex` workspace, `servyi/servex`), runs
+  on the
+  host, where it is permitted to see the keys. It acts like an LLM that
+  needs no key: the runtime's client is pointed at it with no key at all,
+  and it passes what it is asked on to the real LLM, with a key (M17).
+  **Specified.** Its configuration is JSON given as text, in the shape
+  `{ provider, url, keys: [key1, …] }` — one provider, or several under
+  `providers` — with the keys in it as text.
+- **Choosing a provider; several keys.** **Specified.** When providers are
+  several, the request chooses one — in its model, as `zai/glm-5.3-flash`,
+  the way the repository's own tooling names models — and the service
+  strips the name before passing the model on. For a provider with several
+  keys, random keys are tried until one is found that is not rate-limited;
+  a key refused as invalid is set aside like a rate-limited one; a key
+  just refused for use is tried last for half a minute; and a refusal
+  reaches the client only when every key was refused. (Answered
+  2026-12-08, with the approval of `servyi/servex`#1.)
+- Every function of 2.6 is a host function as in M10. State shared by
+  them — the messages, the views — lives in the host runtime's per-VM
+  state.
+- A transition function is looked up by name for every transition. A
+  handle to one, taken before a code change, still runs the old code
+  (M5).
+- The round trip of 2.8 runs inside the engine, on the built-in
+  `JSON`, and the report of 2.8 is produced there too (M6).
+
+### 2.2 The code
+
+**Specified.** One big shared TypeScript source defines any number of
+state types, each of the shape
+
+```ts
+interface State {
+  next_transition: string;
+}
+```
+
+and a table of transitions, keyed by that string:
+
+```ts
+TRANSITIONS[trans]: (State) => (LLM prompt, State) | Result
+```
+
+A transition takes the thread's state and returns one of two things:
+
+- `(LLM prompt, State)` — an LLM prompt to ask, and the state to
+  continue from;
+- `Result` — the task is finished; this value goes back to the thread
+  that spawned this one.
+
+**Specified.** On a `(LLM prompt, State)` outcome the LLM is asked,
+and its reply is added to the context of the thread. The reply is
+visible to the next transition.
+
+**Specified.** A `Result` is passed by reference, not copied: the object
+stays in the shared heap and a reference to it goes to the parent
+(2.4).
+
+### 2.3 Threads
+
+**Specified.** Multiple Rust threads each have their own object, of one
+of the `State` types, in the big shared heap. Each Rust thread
+repeatedly calls the next function on its state.
+
+Each thread has a unique id: the `ContextId` this codebase already has
+(hierarchical, displayed as a dotted name such as `1.2.3`).
+
+**Specified.** Every state is a handle in the host: a Rust thread holds
+its thread's state object as a rooted handle.
+
+*Assumed.* It holds it in the outermost handle scope of its attached
+`Thread`, which lives as long as the thread does; every transition
+opens a scope nested in that one. Between transitions the thread is
+inside `enter_syscall` (2.1). Measured on that shape (M2).
+
+*Assumed.* The thread takes that handle by name: the script leaves the
+state in a global of the engine, and the thread reads the global with a
+property read under its outermost scope. It never reads a pointer
+through the word `eval` or `execute` returns (M12). Measured in E2.
+
+A thread is taken up again by its name: `ContextId::from_name` makes the
+context a dotted name names, and `ContextId::resume_after` lets the ids it
+hands out from then on come after the ones an earlier run left on disk
+(I1).
+
+### 2.4 Subtasks and results
+
+**Specified.** There is an API for creating subtasks; a subtask is a
+new thread. When a thread's transition returns a `Result`, the value is
+sent over a Rust channel to the thread that spawned it, which stores it
+in its own state object:
+
+```ts
+state.children[<child's context id>] = result;
+```
+
+*Assumed.* The spawning thread drains its channel at a transition
+boundary, so that a transition sees the results that have arrived in
+`state.children`. **[Q3]**
+
+**Specified.** The result is passed by handle: the object stays in the
+shared heap and only a reference goes to the parent, which stores it
+into its own state object.
+
+**Specified.** The reference travels as the handle itself: wrapped in a
+newtype that is marked `Send`, it goes over the Rust channel.
+
+A bare handle is not `Send`, and is rooted only through its own thread's
+scope (2.1, M4), so this hand-off carries one obligation, and the spike
+ran it with that obligation met (M9):
+
+1. the child roots the result in its own scope and sends the handle;
+2. the child keeps that scope open, and its thread registered, until the
+   parent acknowledges;
+3. the parent, a running mutator — so no collection can move the object
+   under the read — reads the slot, roots a copy in its own scope, stores
+   it into `state.children[<child id>]`, and acknowledges.
+
+The channel then carries the handle and the child's context id.
+
+Also measured, and not the design: the child puts the object into a
+container reachable from the global object and only the id crosses the
+channel (M4).
+
+### 2.5 Contexts
+
+**Specified.** There is one global store of messages:
+
+```
+messages: DashMap<context id, String>              // the full text of every message
+```
+
+and each thread has its own view of them:
+
+```
+view(thread): DashMap<context id, Option<String>>
+```
+
+What a thread sees of a message is decided by its own view:
+
+| the message's id in this thread's view | the thread's context contains |
+|---|---|
+| absent | nothing — the message is not visible |
+| `Some(summary)` | the summary |
+| `None` | the full text |
+
+A thread's **context** is a string consisting of all its open messages
+and summaries.
+
+**Specified.** A message is created in two ways: by an LLM call, whose
+reply becomes a message; and by the script, through `record` (2.6),
+which stores a string and returns its context id — so the result of an
+external call can be recorded.
+
+Both tables have a file per entry; see 2.10.
+
+*Assumed.* Messages are listed in the order they were opened.
+**[Q7]**
+
+### 2.6 The script-facing API
+
+**Specified.** The host exposes these functions to the script:
+
+| function | effect |
+|---|---|
+| `summarize(msg ctx id, summary)` | in the calling thread's view: `Some(summary)` |
+| `delete(msg ctx id)` | removes the message from the calling thread's view — no longer visible. **Called `forget` in script:** `delete(..)` is the JavaScript operator (M13) |
+| `unfold(ctx id)` | in the calling thread's view: `None` — the full text is visible |
+| `send(msg ctx id, thread ctx id, summary?)` | makes the message visible to that thread, as the summary if one is given, else in full |
+| `get_current_context(thread ctx id)` | that thread's context string |
+| `get_content(msg ctx id)` | the full text of the message |
+| `record(string)` | stores the string as a new message; returns its context id |
+| `recompile()` | asks for the code to be recompiled; see 2.7 |
+| *(subtask creation)* | creates a new thread; name and arguments not decided **[Q1]** |
+
+By their signatures, `summarize`, `delete` and `unfold` act on the view
+of the thread that calls them; `send` and `get_current_context` name a
+thread explicitly. In script, `delete` is called `forget` (M13).
+
+### 2.7 Recompile
+
+**Specified.** The script may change while the system runs. A call to
+`recompile()` takes effect like this:
+
+1. the current transition runs to completion and returns to its Rust
+   thread;
+2. the host waits until **every** Rust thread is at a safepoint outside
+   the VM;
+3. the code is recompiled and replaced;
+4. if it does not compile, the error is added to the context of the
+   thread that asked.
+
+*Measured* (M19): every thread of an engine has the same global object.
+So the new code is run once, and every thread's next lookup by name finds
+it; and compiling it first, without running it, is what step 4 needs
+(2.1). What does not change is each thread's state: the Rust thread holds
+it as a handle.
+
+A thread that holds its state as a handle keeps its `Thread` (2.3), so
+for it "outside the VM" means **inside `enter_syscall`**: it runs no
+script and touches no heap, and the GC does not wait for it. A thread
+that is attached and merely idle does hold up the GC, and with it every
+allocation in the VM (M3).
+
+**Specified.** A waiting thread therefore keeps entering GC safepoints.
+Here its wait is one: a single `enter_syscall` around the whole wait.
+Parking for a collection again and again works as well; both were
+measured, with other threads collecting and allocating meanwhile (M11).
+Plain sleeping between short slices of `enter_syscall` is not used: it
+stalled under constant collections (M11).
+
+*Assumed.* Every thread enters `enter_syscall` between two transitions,
+because the work between them — the LLM call, the store — runs inside
+one. That shape passed every measurement, including the ones the
+back-to-back variant failed (M11); it is to be kept that way until the
+engine's authors have looked at the stalls.
+
+**Specified.** For now the live states are *not* type-checked after a
+code change. If a type error is thrown — once the engine has runtime
+checks that can throw one — the thread goes into recovery (2.9), like
+any other fault.
+
+Left out for now, and to be revisited: re-evaluating every live state
+against the declarations after a code change, with a transform function
+from old state to new state for intended changes.
+
+**Specified.** The code lives in `agent/code.ts` (2.10), and
+`recompile()` compiles what is in that file — which is why it takes no
+argument.
+
+**Specified** (answered 2026-12-08, Q24). The agent's code lives in
+`agent/code.ts`, and `recompile()` loads what is in that file into the
+agent's engine. So a change that is to last is a change to that file.
+A transition defined or altered in place — by a recovery, or by the
+agent itself (2.9) — reaches every thread at once (M19) and is a patch
+for this run only: the next `recompile()` replaces it.
+
+Not said yet: how new source gets into the file, since the script
+cannot write one — **[Q26]** — and who commits it — **[Q25]**.
+
+
+### 2.8 Store and restore
+
+**Specified.** At each transition the Rust thread must:
+
+1. stringify the current state object;
+2. parse the string again;
+3. compare the two deeply.
+
+The engine has `JSON.stringify` and `JSON.parse` built in (2.1), so the
+round trip can run inside it.
+
+If they are **not equal**, the thread goes into recovery (2.9) until the
+state is store-and-restorable. Once it is, the thread stores the state
+to disk:
+
+```
+agent/states/<contextid>.json
+```
+
+**[Q9]**
+
+and only then continues.
+
+The consequence for the script: **a state object is plain data.** It
+holds nothing that does not survive a JSON round trip — no functions,
+no class instances, and no references into the shared heap.
+
+**Specified.** The report names the mismatch as a path into the object,
+followed by the two values that differ:
+
+```
+.<id1>.<id2>[<idx>]…: in original object … in restored object …
+```
+
+Produced by the spike on a state that did not survive the round trip
+(M6):
+
+```
+.f: in original object <function> in restored object <missing>
+.items[1]: in original object undefined in restored object null
+.tmp: in original object NaN in restored object null
+```
+
+### 2.9 Recovery
+
+**Specified.** **Recovery** is one path with three triggers. In each,
+the thread puts what went wrong into its own context, asks the LLM on
+its own Rust thread, and runs any JavaScript the reply carries, in the
+environment of the state. The thread does not continue until the fault
+is gone.
+
+| trigger | what goes into the context | what the LLM is asked to do |
+|---|---|---|
+| the round trip is not equal (2.8) | the serialized object and the mismatch location | repair the JS object, and fix the TS code so the state is store-and-restorable |
+| `TRANSITIONS[state.next_transition]` does not exist | the state, and the missing name | fix the current state, or fix the code and call `recompile()` |
+| a type error is thrown (2.7) | the error | fix the state or the code |
+
+**Specified.** How a recovery runs:
+
+1. what went wrong goes into the thread's own context — for a round
+   trip, the serialized object and the location of the mismatch, found
+   while walking the recreated object;
+2. the LLM is asked. It is a subagent, and it runs on the thread's own
+   Rust thread: the thread waits for it;
+3. the reply may carry JavaScript — for example in a tool call whose
+   fence holds arbitrary JS. That code runs in the environment of the
+   state, so it can change the object;
+4. the check is repeated, until it passes.
+
+The reply may change the TS code as well; that is a code change
+(2.7).
+
+*Assumed.* The exact form of the fence that carries the code is not
+decided. **[Q14]**
+
+**Specified** (answered 2026-12-08). A repair's JavaScript may change
+the code as well as the state: it may define or alter a transition, right
+there in the environment. It does not have to go through the code file.
+Said again by a maintainer on 2026-12-08: a recovery can change the code,
+and so can the agent itself. That change reaches every thread at once
+(M19); whether it is also kept in `agent/code.ts` is **[Q21]**.
+
+*Observed* (M16). Given what the table above says goes into the context —
+the state, and the missing name — the real model's stable choice is the
+code: it defines the missing transition as one that returns the state
+unchanged. The fault is gone; the thread ends at once, its state its
+Result. Whether that is the repair wanted, or the context should also say
+which transitions the code has — so that a repair can send the state on to
+one of them — is **[Q23]**.
+
+*Assumed.* Until `recompile()` exists, that is the only way a recovery
+changes the code: writing `agent/code.ts` and compiling it again is not
+built yet. **[Q21]**
+
+Besides these, the LLM is involved in the ordinary run of a
+transition: a `(LLM prompt, State)` outcome asks it a prompt, and the
+reply joins the thread's context (2.2).
+
+### 2.10 Files on disk
+
+**Specified.**
+
+```
+agent/code.ts                 the shared source; recompile() compiles it (2.7)
+agent/states/<ctxid>.json     the state of the thread with that context id (2.8)
+agent/states/<ctxid>.ctx      that thread's view of its context, as JSON
+agent/memory/<ctxid>.txt      the full text of the message with that context id
+```
+
+**Specified** (answered 2026-12-08). The `.ctx` file is the thread's
+view of 2.5, stored as JSON: a list of `[ctxid, summary]` pairs, in the
+order the messages were opened, with `null` where the thread sees the
+message in full. A message the view does not list is not visible. A
+summary may contain any text, line breaks included.
+
+*Why JSON.* An earlier assumption stored one line per message,
+`ctxid: summary`. That cannot hold a summary with a line break —
+*observed:* `summarize(id, 'line one\nline two')` was accepted, and
+after the store was reopened the summary's second line came back as a
+message. Reading those lines was also hand parsing, which the
+repository's lint policy admits only with a maintainer's approval.
+
+*Assumed.* The `memory` files are the global store of 2.5.
+
+**Specified** (answered 2026-12-08, Q24). The whole agent lives in a
+git repository, with changes to its memory and to its code committed:
+the `agent/` directory above is that repository. Who commits, when, and
+under what name is **[Q25]**.
+
+**Specified.** Both are written whenever the memory they hold changes:
+a `memory` file when a message is created (2.5), a `.ctx` file when the
+thread's view changes — a `summarize`, `delete`, `unfold` or `send` that
+touches it (2.6).
+
+**[Q9]**
+
+## 3. The loop of one thread
+
+My reading of the pieces above, as one procedure. Confirm it.
+
+```
+state = this thread's handle to its state object                   // 2.3
+
+loop {
+    (the thread has been waiting in enter_syscall)              // 2.7
+    drain the result channel into state.children[<child id>]        // 2.4
+
+    look up TRANSITIONS[state.next_transition] by name, every time  // 2.9
+        absent  -> recovery, then retry
+
+    call it with state                                            // 2.2
+        (prompt, state') -> state = state'
+        Result           -> break
+        a type error     -> recovery                               // 2.9
+
+    if a recompile was requested, wait for it here                 // 2.7
+        (every thread detached, or in enter_syscall)
+
+    round-trip check: stringify, parse, compare deeply             // 2.8
+        unequal -> recovery until equal                            // 2.9
+
+    write agent/states/<contextid>.json                            // 2.10
+
+    ask the LLM: get_current_context() + prompt
+        the reply is added to this thread's context               // 2.2
+}
+send the child id over the channel to the spawning thread          // 2.4
+```
+
+### What is implemented of it
+
+In `runtime/src/task.rs` (`Runner::run`), tested in `runtime/tests/loop.rs`
+against an LLM that answers from a script:
+
+- the ordinary path, whole: the lookup by name, the call with the host's
+  handle, the round trip, the store, the ask, the reply into the context;
+- the three faults of 2.9, each detected and sent to recovery rather than
+  to an end: a transition the code does not have, an error a transition
+  threw, a state that does not survive the round trip;
+- recovery as far as it goes without `recompile()`: the fault goes into
+  the context, the LLM is asked on the thread, and the JavaScript of one
+  `js` block in its reply runs in the environment of the state — and may
+  change the code as well (2.9). A repair that does not run is reported
+  in the context, and the fault is tried again;
+- a thread resuming from `agent/states/<ctxid>.json`, its ids continuing
+  after the ones the earlier run handed out (I1).
+
+Not yet: draining results (2.4) — left out for now, by a maintainer's
+word — the wait for a recompile (2.7), and a repair's change to the code
+reaching `agent/code.ts` (Q21).
+
+**A defect, found with M19.** The runtime keeps each thread's state, the
+report the host reads and the thread's context id in globals
+(`globalThis.state`, `__host`, `CTX_ID`) — and those are every thread's.
+Two threads at once would overwrite each other's. It has gone unnoticed
+because no test runs two threads at once. To fix before any does: each
+Rust thread holds its state and its report object as handles, passes them
+to the script, and reads the report's properties by name.
+
+*Assumed*, and implemented that way — confirm or correct:
+
+- **The shim.** The host adds a script of its own to the code,
+  `runtime/src/shim.js`. The host never reads a returned value (M12): it
+  calls a shim function and reads the global `__host` by name.
+- **Telling the outcomes apart.** An outcome that is an array of two is the
+  `(LLM prompt, State)` pair; anything else is the `Result`. **[Q17]**
+- **A first state.** A thread that is not a subtask starts from a state the
+  caller hands in, as JSON — unless an earlier run of it stored one.
+- **Its own name.** The script finds its thread's context id in the global
+  `CTX_ID`, for `get_current_context`.
+- **The ask.** One user message: the thread's context, a blank line, then
+  the prompt. No system message. **[Q18]**
+- **A bound on recovery.** A fault that is still there after five
+  recoveries in a row ends the run, with the fault; the state stays on
+  disk. A failure of the LLM itself ends the run the same way — it is not
+  one of the three faults.
+- **The fence.** One `js` block in the reply carries the repair (Q14).
+- **What a repair may touch.** Specified: the state, and the code too
+  (2.9). The request tells the model both.
+
+## 4. Invariants
+
+Stated so that they can be reviewed and tested.
+
+- **I1 — identity.** A thread, its context id and its state object
+  correspond one to one; ids are never reused.
+- **I2 — plain data.** A state object survives stringify → parse
+  unchanged (deep equality) at every transition boundary. A thread
+  whose state does not is repaired; it does not continue.
+- **I3 — durable before continue.** A thread continues past a
+  transition only after its state is on disk.
+- **I4 — code swap at a safepoint.** The code is replaced only when
+  every Rust thread is outside the VM.
+- **I5 — visibility.** A thread sees a message exactly when the
+  message is in that thread's view; it sees the summary or the full
+  text according to the view's entry.
+- **I6 — results find their parent.** A child's `Result` reaches
+  exactly the thread that spawned it, and is stored under that child's
+  context id.
+- **I7 — a fault is not a crash.** A round trip that is not equal, a
+  missing transition or a thrown type error sends the thread to
+  recovery; none of them ends the thread.
+- **I8 — in host code, in `enter_syscall`.** A thread that holds its
+  `Thread` and is not running script is inside `enter_syscall`.
+- **I9 — lookups follow the code.** A transition function is looked up
+  by name at every transition; nothing caches one across a code change.
+
+## 5. What this replaces
+
+**Specified.** The direction is dropped; the following are superseded
+by this design and are not to be built upon:
+
+- `src/checkpoint.rs` — the two-piece checkpointing/handle library;
+- `src/state.rs` — the state machine layer over it;
+- `snapshot/` and `cross-version-fixtures/`.
+
+**Said by a maintainer** (2026-12-08). This design is a different
+paradigm, and has its own repository, [`servyi/servyi`](https://github.com/servyi/servyi).
+The code listed above stays where it is, in `servyi/states`, as the
+record of the earlier direction.
+
+What carries over: `ContextId` as the thread and message ids of this
+design — in `runtime/src/context_id.rs` of the new repository, where
+the runtime takes it from.
+
+## Open questions
+
+Numbers are stable: a question that gets answered leaves this table,
+and its answer goes into the body as specified.
+
+| # | Question |
+|---|---|
+| Q1 | Creating a subtask: the API's name, and what it is given (a state object? a transition name? a prompt?). |
+| Q3 | When does a spawning thread write arrived results into `state.children` — at every transition boundary, as assumed in 2.4? |
+| Q7 | In what order are messages listed in a thread's context: the order they were opened, or something else? |
+| Q9 | `<ctxid>` in a file name: is it the dotted name, so the file is `agent/states/1.2.3.json`? |
+| Q14 | What is the form of the fence in an LLM reply that carries JavaScript to run — and what is a recovery asked, in words? |
+| Q17 | At run time, how does the host tell a `(LLM prompt, State)` outcome from a `Result`? Assumed: an array of two is the pair. |
+| Q18 | What exactly is the LLM asked for a transition: is it one user message holding the context and then the prompt, with no system message? |
+| Q21 | When a repair changes the code from its JavaScript — a transition defined or altered in the environment — is that change also written to `agent/code.ts`, so that it outlives the run? |
+| Q25 | The agent's repository (2.10): who commits, and when — after each change to memory, and at each change to the code, before `recompile()` loads it? What does a commit say, and whose name is on it? |
+| Q26 | How does new code get into `agent/code.ts`? The script cannot write a file. One way: the LLM's reply carries the new source in a block, and the host writes it. Another: something outside edits the file, and the script calls `recompile()`. |
+| Q23 | For a state that names a transition the code does not have, the real model repairs by defining that transition as a no-op (M16). Is that acceptable, or should the fault put into the context also list the transitions the code does have, so that a repair can send the state on to one of them? |
+| Q19 | How is the TypeScript erased to the JavaScript the engine takes? For now `agent/code.ts` has to hold plain JavaScript — which is valid TypeScript — because no TypeScript tool is at hand. |
