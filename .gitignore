@@ -1,1 +1,4 @@
 /target
+
+# The spike is a workspace of its own, with a build directory of its own.
+/spike/kette-vm/target

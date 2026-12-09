@@ -1,0 +1,27 @@
+[package]
+name = "servyi-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "The host of docs/design.md: threads, contexts and states on an embeddable engine"
+license = "MIT"
+
+[dependencies]
+dashmap = "6"
+vm = { git = "https://github.com/TriedAngle/KetteVM", rev = "c856ff7" }
+mark_sweep = { git = "https://github.com/TriedAngle/KetteVM", rev = "c856ff7" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The SSE the LLM answers in, decoded by the state machine of `sse-core`
+# (the decode layer of `eventsource` crates): no parsing of the wire here.
+sse-core = { version = "0.3", default-features = false }
+tracing = "0.1"
+ureq = { version = "2", features = ["json", "charset"] }
+# ureq's own URL library: the endpoint of every request is built by it.
+url = "2"
+
+[dev-dependencies]
+# The LLM service, in its own repository; a dev-dependency, for the tests
+# that run the runtime's client through it. Pinned to the commit the PR was
+# squash-merged to main as.
+servyi-llm-service = { git = "https://github.com/servyi/servex", rev = "6ef59d0bb42a273521490bafb0fbde3ac6bd533f", features = ["test-support"] }
+tempfile = "3"

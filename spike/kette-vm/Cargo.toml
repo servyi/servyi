@@ -1,0 +1,22 @@
+# Spike for docs/design.md: measurements against the engine, at the commit the
+# design was written against. Its own workspace on purpose: the repository's
+# build, test and lint commands do not include it.
+[package]
+name = "kette-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "kette_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kette-spike"
+path = "src/main.rs"
+
+[dependencies]
+vm = { git = "https://github.com/TriedAngle/KetteVM", rev = "c856ff7" }
+mark_sweep = { git = "https://github.com/TriedAngle/KetteVM", rev = "c856ff7" }
+
+[workspace]
