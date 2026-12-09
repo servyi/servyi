@@ -12,12 +12,14 @@
 //! key can be read and adds it on the way to the provider.
 
 use std::fmt;
-use std::io::{BufRead, BufReader};
+use std::io::Read as _;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sse_core::{SseDecoder, SseEvent};
 use tracing::{debug, warn};
+use url::Url;
 
 /// What a thread asks, and waits for.
 pub trait Llm: Send + Sync {
@@ -48,10 +50,17 @@ const RATE_LIMIT_MAX_SECS: u64 = 120;
 
 const HEADER_ACCEPT: &str = "Accept";
 const MIME_EVENT_STREAM: &str = "text/event-stream";
-const URL_PATH_SEPARATOR: char = '/';
-const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
-const SSE_DATA_PREFIX: &str = "data:";
+/// The words of the endpoint's path, after the base URL.
+const ENDPOINT_PATH: &[&str] = &["chat", "completions"];
 const SSE_DONE: &str = "[DONE]";
+/// How many bytes one read of the stream asks the socket for.
+const READ_CHUNK: usize = 8 * 1024;
+/// The buffer one read of the stream fills, empty to begin with.
+/// The buffer one read of the stream fills, empty to begin with.
+const EMPTY_CHUNK: [u8; READ_CHUNK] = [0; READ_CHUNK];
+/// What the reader says when the decoder refuses an event for its size.
+const OVERSIZED_EVENT: &str = "an event of the stream was too large for the decoder";
+const CTX_NOT_A_URL: &str = "the api_base is not a URL";
 const ROLE_USER: &str = "user";
 /// The finish reason of a reply the provider cut short.
 const FINISH_LENGTH: &str = "length";
@@ -130,7 +139,7 @@ fn is_rate_limit(reason: &str) -> bool {
 /// A client of one OpenAI-compatible chat endpoint.
 pub struct Chat {
     agent: ureq::Agent,
-    url: String,
+    url: Url,
     config: ChatConfig,
 }
 
@@ -199,33 +208,51 @@ impl Stream {
     fn new(response: ureq::Response) -> Self {
         let (send, events) = mpsc::channel();
         let _reader = std::thread::spawn(move || {
-            let lines = BufReader::new(response.into_reader()).lines();
-            for line in lines {
-                let line = match line {
-                    Ok(line) => line,
+            let mut reader = response.into_reader();
+            // The wire's grammar is the decoder's (`sse-core`, the decode
+            // layer of the eventsource crates): this thread moves bytes and
+            // events, and parses nothing of the stream itself.
+            let mut decoder = SseDecoder::new();
+            let mut chunk = EMPTY_CHUNK;
+            'reading: loop {
+                let read = match reader.read(&mut chunk) {
+                    // the stream ended
+                    Ok(0) => break 'reading,
+                    Ok(read) => read,
                     Err(e) => match e.kind() {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
                             // the wake-up of a quiet socket
                             if send.send(Event::Data(String::new())).is_err() {
-                                break;
+                                break 'reading;
                             }
                             continue;
                         }
                         _ => {
                             let _ = send.send(Event::Error(e.to_string()));
-                            break;
+                            break 'reading;
                         }
                     },
                 };
-                let Some(payload) = line.trim().strip_prefix(SSE_DATA_PREFIX) else {
-                    continue; // a heartbeat, an `event:` or an `id:` line
-                };
-                let payload = payload.trim();
-                if payload == SSE_DONE {
-                    break;
-                }
-                if !payload.is_empty() && send.send(Event::Data(payload.to_string())).is_err() {
-                    break;
+                let mut window = &chunk[..read];
+                while let Some(event) = decoder.next(&mut window) {
+                    let message = match event {
+                        Ok(SseEvent::Message(message)) => message,
+                        // the provider's hint of when to come back: this
+                        // stream is one, and asking again is the consumer's,
+                        // with its own backoff
+                        Ok(SseEvent::Retry(_)) => continue,
+                        Err(e) => {
+                            let _ = send.send(Event::Error(format!("{OVERSIZED_EVENT}: {e}")));
+                            break 'reading;
+                        }
+                    };
+                    if message.data == SSE_DONE {
+                        // the provider's end marker, not an event to hand on
+                        break 'reading;
+                    }
+                    if send.send(Event::Data(message.data)).is_err() {
+                        break 'reading;
+                    }
                 }
             }
             let _ = send.send(Event::Eof);
@@ -250,15 +277,30 @@ enum Read {
 }
 
 impl Chat {
-    /// The client of `config`.
-    pub fn new(config: ChatConfig) -> Self {
-        let base = config.api_base.trim().trim_end_matches(URL_PATH_SEPARATOR);
-        let url = format!("{base}{CHAT_COMPLETIONS_PATH}");
+    /// The client of `config`, whose `api_base` names the address it asks.
+    ///
+    /// The endpoint is built by the URL library: a base with or without a
+    /// trailing slash names the same endpoint, and a base with a path of its
+    /// own keeps it (`https://host/v1` asks `/v1/chat/completions`). A base
+    /// that is not a URL is a configuration error, here at construction —
+    /// not a failed request, five retries later.
+    pub fn new(config: ChatConfig) -> Result<Self, String> {
+        let base = config.api_base.trim();
+        let mut url = Url::parse(base).map_err(|e| format!("{CTX_NOT_A_URL}: {e}"))?;
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| format!("{CTX_NOT_A_URL}: {base}"))?;
+        let _ = segments.pop_if_empty();
+        for segment in ENDPOINT_PATH {
+            let _ = segments.push(segment);
+        }
+        // the segments hold the URL borrowed: give it back before it moves
+        drop(segments);
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(SOCKET_WAKEUP)
             .build();
-        Self { agent, url, config }
+        Ok(Self { agent, url, config })
     }
 
     /// Open the stream of one request.
@@ -266,7 +308,7 @@ impl Chat {
         // no authorization is set here: the service puts its own on
         let ask = self
             .agent
-            .post(&self.url)
+            .post(self.url.as_str())
             .set(HEADER_ACCEPT, MIME_EVENT_STREAM);
         match ask.send_json(request) {
             Ok(response) => Ok(Stream::new(response)),

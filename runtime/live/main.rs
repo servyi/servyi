@@ -35,7 +35,7 @@ const SUMS: [(u32, u32); 2] = [(2, 3), (17, 25)];
 fn provider() -> Option<Chat> {
     let base = std::env::var(BASE).ok()?;
     let model = std::env::var(MODEL).ok()?;
-    Some(Chat::new(ChatConfig::new(&base, &model)))
+    Some(Chat::new(ChatConfig::new(&base, &model)).expect("the base names an address"))
 }
 
 #[test]

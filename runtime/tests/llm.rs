@@ -30,6 +30,9 @@ enum Reply {
     Error(&'static str, &'static str),
     /// A stream's headers, then silence for this long, then a close.
     Silent(Duration),
+    /// A stream's body written in pieces, with a pause between each: the
+    /// events arrive broken in the middle, as a TCP stream breaks them.
+    Dribbled(Vec<String>, Duration),
 }
 
 const OK: &str = "HTTP/1.1 200 OK";
@@ -138,6 +141,14 @@ fn endpoint(
                         thread::sleep(silent);
                         String::new()
                     }
+                    Reply::Dribbled(pieces, pause) => {
+                        let _ = socket.write_all(format!("{OK}\r\n{SSE_HEADERS}").as_bytes());
+                        for piece in pieces {
+                            thread::sleep(pause);
+                            let _ = socket.write_all(piece.as_bytes());
+                        }
+                        String::new()
+                    }
                 };
                 let _ = socket.write_all(answer.as_bytes());
                 let _ = socket.shutdown(Shutdown::Both);
@@ -170,7 +181,10 @@ fn endpoint(
     config.rate_limit_max = Duration::from_millis(2);
     config.stream_timeout = Duration::from_secs(5);
     tune(&mut config);
-    (Chat::new(config), server)
+    (
+        Chat::new(config).expect("the service's address is a URL"),
+        server,
+    )
 }
 
 /// The JSON body of a request.
@@ -283,6 +297,27 @@ fn a_stream_that_stays_silent_is_given_up_when_quiet_outlasts_the_wake_ups() {
 }
 
 #[test]
+fn an_event_the_stream_broke_in_the_middle_of_is_read_whole() {
+    // the pieces cut the first data line in the middle: what arrived is
+    // held, and the event is completed when the rest of it comes
+    const PIECES: [&str; 4] = [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"  He",
+        "l\"}}]}\n\n: keep-alive\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lo \"",
+        "}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    ];
+    let (chat, server) = endpoint(
+        vec![Reply::Dribbled(
+            PIECES.iter().map(|piece| piece.to_string()).collect(),
+            Duration::from_millis(150),
+        )],
+        |_| {},
+    );
+    assert_eq!(chat.ask("q").expect("a reply"), "Hello");
+    let _ = server.join().expect("the server ends");
+}
+
+#[test]
 fn a_reply_cut_short_at_the_length_limit_is_returned() {
     let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"partial an\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
     let (chat, server) = endpoint(vec![Reply::Stream(cut.to_string())], |_| {});
@@ -323,7 +358,7 @@ fn the_client_talks_to_an_llm_service_and_holds_no_key() {
     // the client gets an address: there is no key to give it
     let mut config = ChatConfig::new(&service, "the-model");
     config.stream_timeout = Duration::from_secs(5);
-    let chat = Chat::new(config);
+    let chat = Chat::new(config).expect("the service's address is a URL");
 
     assert_eq!(chat.ask("the question").expect("a reply"), "Hello");
     let asked = provider.asked();
