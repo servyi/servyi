@@ -348,3 +348,55 @@ fn an_unknown_message_or_thread_is_reported_to_the_host() {
     );
     let _ = thread;
 }
+
+#[test]
+fn the_view_functions_of_a_message_the_store_does_not_hold_are_reported() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let (mut session, thread) = join(&engine);
+
+    // `send` of an unknown message was already reported; `summarize`,
+    // `forget` and `unfold` are too: none of them may act on — or invent —
+    // a message the store does not hold
+    session
+        .eval("summarize('0.0.0', 'a summary of nothing'); forget('0.0.0'); unfold('0.0.0');")
+        .expect("the script runs");
+    let failures = engine.drain_failures();
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    for failure in &failures {
+        assert!(failure.contains("no such message: `0.0.0`"), "{failure}");
+    }
+
+    // no block was invented: the thread's context is empty
+    let reopened = ContextStore::open(dir.path()).expect("the store opens again");
+    assert_eq!(
+        reopened
+            .current_context(&thread)
+            .expect("the view is there"),
+        ""
+    );
+}
+
+#[test]
+fn a_view_that_names_a_message_the_store_does_not_hold_makes_no_block() {
+    // a view file of an earlier run can name a message whose memory file
+    // is gone: the context ignores the one, and keeps the other
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(servyi_runtime::context::RUNTIME_DIR);
+    let states = agent.join(servyi_runtime::context::STATES_DIR);
+    let memory = agent.join(servyi_runtime::context::MEMORY_DIR);
+    std::fs::create_dir_all(&states).expect("the states directory");
+    std::fs::create_dir_all(&memory).expect("the memory directory");
+    std::fs::write(
+        states.join("1.5.ctx"),
+        "[[\"1.5.8\",null],[\"1.5.9\",null]]\n",
+    )
+    .expect("the view is written");
+    std::fs::write(memory.join("1.5.8.txt"), "the kept text").expect("the memory is written");
+
+    let reopened = ContextStore::open(dir.path()).expect("the store opens again");
+    assert_eq!(
+        reopened.current_context("1.5").expect("the view is there"),
+        "--- 1.5.8 ---\nthe kept text\n"
+    );
+}

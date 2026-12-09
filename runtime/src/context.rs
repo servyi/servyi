@@ -79,6 +79,12 @@ impl View {
     fn context(&self, messages: &DashMap<String, String>) -> String {
         let mut context = String::new();
         for id in &self.order {
+            // a message the store does not hold makes no block: a view may
+            // name one — a hand-edited file, a memory file since removed —
+            // and the context ignores it
+            if !messages.contains_key(id) {
+                continue;
+            }
             let (mark, text) = match self.summary(id) {
                 Some(summary) => (SUMMARY_MARK, summary),
                 None => ("", full_text(messages, id)),
@@ -251,11 +257,13 @@ impl ContextStore {
 
     /// `summarize`: the thread sees the summary in place of the full text.
     pub fn summarize(&self, thread: &str, message: &str, summary: &str) -> io::Result<()> {
+        self.known_message(message)?;
         self.set_sight(thread, message, Sight::Summary(summary.to_string()))
     }
 
     /// `delete`: the message is no longer visible to the thread.
     pub fn delete(&self, thread: &str, message: &str) -> io::Result<()> {
+        self.known_message(message)?;
         let mut view = self.view_mut(thread)?;
         let _was_visible = view.remove(message);
         self.write_view(thread, &view)
@@ -263,15 +271,14 @@ impl ContextStore {
 
     /// `unfold`: the thread sees the full text again.
     pub fn unfold(&self, thread: &str, message: &str) -> io::Result<()> {
+        self.known_message(message)?;
         self.set_sight(thread, message, Sight::Full)
     }
 
     /// `send`: the message becomes visible to `thread` — as `summary` when
     /// there is one, else in full.
     pub fn send(&self, message: &str, thread: &str, summary: Option<&str>) -> io::Result<()> {
-        if !self.messages.contains_key(message) {
-            return Err(unknown_message(message));
-        }
+        self.known_message(message)?;
         let sight = match summary {
             Some(summary) => Sight::Summary(summary.to_string()),
             None => Sight::Full,
@@ -297,6 +304,16 @@ impl ContextStore {
         self.views
             .get_mut(thread)
             .ok_or_else(|| unknown_thread(thread))
+    }
+
+    /// The message the view changes act on, when the store holds it: none
+    /// of them may act on — or invent — a message the store does not have.
+    fn known_message(&self, message: &str) -> io::Result<()> {
+        if self.messages.contains_key(message) {
+            Ok(())
+        } else {
+            Err(unknown_message(message))
+        }
     }
 
     /// Change what `thread` sees of `message`, and write the view file —
