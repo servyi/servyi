@@ -180,44 +180,45 @@ impl Runner {
         )
         .map_err(|e| format!("{CTX_START}: {e}"))?;
 
-        let run = self.object(t, scope, TRANSITION_STEP_GLOBAL)?;
-        let check = self.object(t, scope, ROUND_TRIP_CHECK_GLOBAL)?;
+        let run = object(t, scope, TRANSITION_STEP_GLOBAL)?;
+        let check = object(t, scope, ROUND_TRIP_CHECK_GLOBAL)?;
         let mut in_a_row = 0;
         loop {
             // read again every time: a repair may have replaced the object
-            let state = self.object(t, scope, THREAD_STATE_GLOBAL)?;
+            let state = object(t, scope, THREAD_STATE_GLOBAL)?;
             script::call(t, run, Some(state))?;
-            let host = self.object(t, scope, HOST_REPORT_GLOBAL)?;
-            let kind = self.text(t, scope, host, OUTCOME_KIND_PROPERTY)?;
+            let host = object(t, scope, HOST_REPORT_GLOBAL)?;
+            let kind = text(t, scope, host, OUTCOME_KIND_PROPERTY)?;
             match kind.as_str() {
                 OUTCOME_ASK => {
-                    let prompt = self.text(t, scope, host, PROMPT_PROPERTY)?;
+                    let prompt = text(t, scope, host, PROMPT_PROPERTY)?;
                     // the round trip (2.8), and recovery until it passes
                     loop {
                         script::call(t, check, None)?;
-                        let report = self.text(t, scope, host, MISMATCH_REPORT_PROPERTY)?;
+                        let report = text(t, scope, host, MISMATCH_REPORT_PROPERTY)?;
                         if report.is_empty() {
                             break;
                         }
-                        let text = self.text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
-                        let fault = format!("{FAULT_ROUND_TRIP}{LF}{report}{LF}{THE_STATE} {text}");
+                        let serialized = text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
+                        let fault =
+                            format!("{FAULT_ROUND_TRIP}{LF}{report}{LF}{THE_STATE} {serialized}");
                         in_a_row = self.recover(t, within, &fault, in_a_row)?;
                     }
                     // durable before continuing (I3)
-                    let text = self.text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
+                    let serialized = text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
                     self.host(t, || {
                         self.store
-                            .store_state(name, &text)
+                            .store_state(name, &serialized)
                             .map_err(|e| e.to_string())
                     })?;
                     // the LLM is asked; its reply joins this thread's context (2.2)
                     self.host(t, || self.ask(within, &prompt))?;
                     in_a_row = FAULTS_RESET;
                 }
-                OUTCOME_RESULT => return self.text(t, scope, host, SERIALIZED_TEXT_PROPERTY),
+                OUTCOME_RESULT => return text(t, scope, host, SERIALIZED_TEXT_PROPERTY),
                 // a transition the code does not have, or an error it threw
                 OUTCOME_MISSING_TRANSITION | OUTCOME_THROWN => {
-                    let error = self.text(t, scope, host, FAULT_PROPERTY)?;
+                    let error = text(t, scope, host, FAULT_PROPERTY)?;
                     let fault = format!("{FAULT_PREFIX}{error}");
                     in_a_row = self.recover(t, within, &fault, in_a_row)?;
                 }
@@ -285,31 +286,29 @@ impl Runner {
     ) -> Result<R, String> {
         t.heap().enter_syscall(work)
     }
+}
 
-    /// The global `name` as an object, rooted.
-    fn object<'s>(
-        &self,
-        t: &mut Thread,
-        scope: &'s HandleScope<'_>,
-        name: &str,
-    ) -> Result<Handle<'s, vm::Object>, String> {
-        script::object(t, scope, name)?.ok_or_else(|| format!("{CTX_NO_OBJECT}: {name}"))
-    }
+/// The global `name` as an object, rooted — a global the shim leaves.
+fn object<'s>(
+    t: &mut Thread,
+    scope: &'s HandleScope<'_>,
+    name: &str,
+) -> Result<Handle<'s, vm::Object>, String> {
+    script::object(t, scope, name)?.ok_or_else(|| format!("{CTX_NO_OBJECT}: {name}"))
+}
 
-    /// The text of the property `name` of `holder`. The script left none:
-    /// that is a fault of the host's own part of the script, reported as such.
-    fn text(
-        &self,
-        t: &mut Thread,
-        scope: &HandleScope<'_>,
-        holder: Handle<'_, vm::Object>,
-        name: &str,
-    ) -> Result<String, String> {
-        let missing = || format!("{CTX_NO_TEXT}: {name}");
-        script::text_of(t, scope, holder, name)
-            .map_err(|e| format!("{CTX_NO_TEXT}: {name}: {e}"))?
-            .ok_or_else(missing)
-    }
+/// The text of the property `name` of `holder`. The script left none: that
+/// is a fault of the host's own part of the script, reported as such.
+fn text(
+    t: &mut Thread,
+    scope: &HandleScope<'_>,
+    holder: Handle<'_, vm::Object>,
+    name: &str,
+) -> Result<String, String> {
+    let missing = || format!("{CTX_NO_TEXT}: {name}");
+    script::text_of(t, scope, holder, name)
+        .map_err(|e| format!("{CTX_NO_TEXT}: {name}: {e}"))?
+        .ok_or_else(missing)
 }
 
 const LF: &str = "\n";

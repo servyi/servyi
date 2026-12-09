@@ -30,7 +30,8 @@ pub struct Host {
     /// Set once, by [`Engine::new`], before the VM is shared.
     store: OnceLock<Arc<ContextStore>>,
     /// The context id of every engine thread that joined, by engine id.
-    threads: DashMap<u64, ContextId>,
+    /// Shared as `Arc`: the id's child counter is one counter, not a copy.
+    threads: DashMap<u64, Arc<ContextId>>,
     /// What a host function could not do. The host drains it.
     failures: Mutex<Vec<String>>,
 }
@@ -120,26 +121,18 @@ const fn entry(name: &'static str, arity: u32, native: fn() -> NativeFn) -> Entr
     }
 }
 
-const RECORD: Entry = entry("record", 1, || record);
-const SUMMARIZE: Entry = entry("summarize", 2, || summarize);
-const FORGET: Entry = entry("forget", 1, || forget);
-const UNFOLD: Entry = entry("unfold", 1, || unfold);
-const SEND: Entry = entry("send", 3, || send);
-const CURRENT_CONTEXT: Entry = entry("get_current_context", 1, || current_context);
-const CONTENT: Entry = entry("get_content", 1, || content);
-
 /// How many host functions there are.
 const FUNCTION_COUNT: usize = 7;
 
 /// Every host function, in the order the design lists them (2.6).
 const FUNCTIONS: [Entry; FUNCTION_COUNT] = [
-    RECORD,
-    SUMMARIZE,
-    FORGET,
-    UNFOLD,
-    SEND,
-    CURRENT_CONTEXT,
-    CONTENT,
+    entry("record", 1, || record),
+    entry("summarize", 2, || summarize),
+    entry("forget", 1, || forget),
+    entry("unfold", 1, || unfold),
+    entry("send", 3, || send),
+    entry("get_current_context", 1, || current_context),
+    entry("get_content", 1, || content),
 ];
 
 impl EdgeVisitable for Host {
@@ -162,22 +155,38 @@ const THIRD_ARGUMENT: usize = 2;
 const NO_STORE: &str = "the engine has no store";
 const NO_CONTEXT: &str = "the calling thread has not joined the store";
 
+/// The calling thread, with the store it joined — or what stopped the call.
+/// For the host functions that act on the thread that called them.
+fn caller(ctx: &HostCtx<'_>) -> Result<(Arc<ContextStore>, Arc<ContextId>), String> {
+    let host = ctx.runtime::<Host>();
+    match (host.store(), host.threads.get(&ctx.state.id())) {
+        (Some(store), Some(thread)) => Ok((Arc::clone(store), Arc::clone(&thread))),
+        (None, _) => Err(NO_STORE.to_string()),
+        (_, None) => Err(NO_CONTEXT.to_string()),
+    }
+}
+
+/// The store, without the calling thread — for the host functions that
+/// name their thread or message in their arguments.
+fn store_only(ctx: &HostCtx<'_>) -> Result<Arc<ContextStore>, String> {
+    ctx.runtime::<Host>()
+        .store()
+        .map(Arc::clone)
+        .ok_or_else(|| NO_STORE.to_string())
+}
+
 /// `record(text) -> string`: a new message of the calling thread, which
 /// sees it in full. Returns the message's context id.
 fn record<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let engine_id = ctx.state.id();
     let text = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let thread = host.threads.get(&engine_id);
-    let reported = match (host.store(), thread, text) {
-        (Some(store), Some(thread), Some(text)) => store
+    let reported = caller(&ctx).and_then(|(store, thread)| match text {
+        Some(text) => store
             .record(&thread, &text)
             .map(Outcome::Text)
             .map_err(|e| e.to_string()),
-        (None, _, _) => Err(NO_STORE.to_string()),
-        (_, None, _) => Err(NO_CONTEXT.to_string()),
-        (_, _, None) => Err("record: the text is missing".to_string()),
-    };
+        None => Err("record: the text is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -185,20 +194,15 @@ fn record<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, V
 /// place of the full text.
 fn summarize<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let engine_id = ctx.state.id();
     let message = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
     let summary = argument(&*ctx.heap, &args, SECOND_ARGUMENT);
-    let reported = match (host.store(), host.thread(engine_id), message, summary) {
-        (Some(store), Some(thread), Some(message), Some(summary)) => store
-            .summarize(&thread, &message, &summary)
+    let reported = caller(&ctx).and_then(|(store, thread)| match (message, summary) {
+        (Some(message), Some(summary)) => store
+            .summarize(&thread.to_string(), &message, &summary)
             .map(|()| Outcome::Nothing)
             .map_err(|e| e.to_string()),
-        (None, _, _, _) => Err(NO_STORE.to_string()),
-        (_, None, _, _) => Err(NO_CONTEXT.to_string()),
-        (_, _, None, _) | (_, _, _, None) => {
-            Err("summarize: a message id or the summary is missing".to_string())
-        }
-    };
+        _ => Err("summarize: a message id or the summary is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -209,34 +213,28 @@ fn summarize<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
 /// the operator, so no function can be called under that name from script.
 fn forget<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let engine_id = ctx.state.id();
     let message = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let reported = match (host.store(), host.thread(engine_id), message) {
-        (Some(store), Some(thread), Some(message)) => store
-            .delete(&thread, &message)
+    let reported = caller(&ctx).and_then(|(store, thread)| match message {
+        Some(message) => store
+            .delete(&thread.to_string(), &message)
             .map(|()| Outcome::Nothing)
             .map_err(|e| e.to_string()),
-        (None, _, _) => Err(NO_STORE.to_string()),
-        (_, None, _) => Err(NO_CONTEXT.to_string()),
-        (_, _, None) => Err("forget: the message id is missing".to_string()),
-    };
+        None => Err("forget: the message id is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
 /// `unfold(ctx id)`: the calling thread sees the full text again.
 fn unfold<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let engine_id = ctx.state.id();
     let message = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let reported = match (host.store(), host.thread(engine_id), message) {
-        (Some(store), Some(thread), Some(message)) => store
-            .unfold(&thread, &message)
+    let reported = caller(&ctx).and_then(|(store, thread)| match message {
+        Some(message) => store
+            .unfold(&thread.to_string(), &message)
             .map(|()| Outcome::Nothing)
             .map_err(|e| e.to_string()),
-        (None, _, _) => Err(NO_STORE.to_string()),
-        (_, None, _) => Err(NO_CONTEXT.to_string()),
-        (_, _, None) => Err("unfold: the context id is missing".to_string()),
-    };
+        None => Err("unfold: the context id is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -247,16 +245,13 @@ fn send<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Val
     let message = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
     let thread = argument(&*ctx.heap, &args, SECOND_ARGUMENT);
     let summary = argument(&*ctx.heap, &args, THIRD_ARGUMENT);
-    let reported = match (host.store(), message, thread) {
-        (Some(store), Some(message), Some(thread)) => store
+    let reported = store_only(&ctx).and_then(|store| match (message, thread) {
+        (Some(message), Some(thread)) => store
             .send(&message, &thread, summary.as_deref())
             .map(|()| Outcome::Nothing)
             .map_err(|e| e.to_string()),
-        (None, _, _) => Err(NO_STORE.to_string()),
-        (_, None, _) | (_, _, None) => {
-            Err("send: the message id or the thread is missing".to_string())
-        }
-    };
+        _ => Err("send: the message id or the thread is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -264,14 +259,13 @@ fn send<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Val
 fn current_context<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let thread = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let reported = match (host.store(), thread) {
-        (Some(store), Some(thread)) => store
+    let reported = store_only(&ctx).and_then(|store| match thread {
+        Some(thread) => store
             .current_context(&thread)
             .map(Outcome::Text)
             .map_err(|e| e.to_string()),
-        (None, _) => Err(NO_STORE.to_string()),
-        (_, None) => Err("get_current_context: the thread is missing".to_string()),
-    };
+        None => Err("get_current_context: the thread is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -280,13 +274,12 @@ fn current_context<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
 fn content<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let message = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let reported = match (host.store(), message) {
-        (Some(store), Some(message)) => Ok(store
+    let reported = store_only(&ctx).and_then(|store| match message {
+        Some(message) => Ok(store
             .content(&message)
             .map_or(Outcome::Undefined, Outcome::Text)),
-        (None, _) => Err(NO_STORE.to_string()),
-        (_, None) => Err("get_content: the message id is missing".to_string()),
-    };
+        None => Err("get_content: the message id is missing".to_string()),
+    });
     finish(ctx, host, reported)
 }
 
@@ -344,7 +337,6 @@ pub(crate) fn record_from_host(vm: &VM, engine_id: u64, text: &str) -> Result<St
         _ => Err(NO_CONTEXT.to_string()),
     }
 }
-
 /// The engine: one VM with one heap. A clone shares it.
 #[derive(Clone)]
 pub struct Engine {
@@ -405,12 +397,8 @@ impl Engine {
         };
         // `next_thread_id` counts up and never repeats (`vm_core/src/
         // threading.rs`), so a fresh engine id has no previous thread
-        let _previous = host.threads.insert(session.engine_id(), ctx);
-        let failures = self.drain_failures();
-        match failures.first() {
-            Some(failure) => Err(failure.clone()),
-            None => Ok(session),
-        }
+        let _previous = host.threads.insert(session.engine_id(), Arc::new(ctx));
+        Ok(session)
     }
 }
 
