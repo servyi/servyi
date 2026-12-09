@@ -263,6 +263,26 @@ fn a_stream_that_stays_silent_is_asked_again() {
 }
 
 #[test]
+fn a_stream_that_stays_silent_is_given_up_when_quiet_outlasts_the_wake_ups() {
+    // the shape the default configuration has: the first quiet (2 s here)
+    // is longer than the socket's 1 s wake-ups, so only a deadline the
+    // wake-ups cannot push back ends this stream
+    let (chat, _server) = endpoint(vec![Reply::Silent(Duration::from_secs(8))], |config| {
+        config.stream_timeout = Duration::from_millis(500);
+        config.max_retries = 0;
+    });
+    let started = Instant::now();
+    let err = chat.ask("q").expect_err("the stream stays silent");
+    assert!(err.contains("timeout after 2000ms"), "{err}");
+    // not the 8 s the server held the stream open
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn a_reply_cut_short_at_the_length_limit_is_returned() {
     let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"partial an\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
     let (chat, server) = endpoint(vec![Reply::Stream(cut.to_string())], |_| {});

@@ -14,7 +14,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -296,32 +296,41 @@ impl Chat {
         let mut content = String::new();
         let mut answering = false;
         let mut finish_reason = None;
+        // The window of quiet that ends the stream runs from the last real
+        // event — read entry, or a chunk — and the wake-ups of a quiet
+        // socket do not move it: a stream that stays silent past its time
+        // is over, however alive the socket looks.
+        let mut since = Instant::now();
         loop {
             let quiet = if answering {
                 self.config.stream_timeout
             } else {
                 self.config.stream_timeout * FIRST_CONTENT_FACTOR
             };
-            let failure = match stream.next(quiet) {
+            let deadline = since + quiet;
+            let failure = match stream.next(deadline.saturating_duration_since(Instant::now())) {
                 // the wake-up of a quiet socket
                 Some(Event::Data(payload)) if payload.is_empty() => continue,
-                Some(Event::Data(payload)) => match serde_json::from_str::<Chunk>(&payload) {
-                    Ok(chunk) => {
-                        if let Some(choice) = chunk.choices.first() {
-                            if let Some(piece) = choice.delta.content.as_deref() {
-                                if !piece.is_empty() {
-                                    answering = true;
-                                    content.push_str(piece);
+                Some(Event::Data(payload)) => {
+                    since = Instant::now();
+                    match serde_json::from_str::<Chunk>(&payload) {
+                        Ok(chunk) => {
+                            if let Some(choice) = chunk.choices.first() {
+                                if let Some(piece) = choice.delta.content.as_deref() {
+                                    if !piece.is_empty() {
+                                        answering = true;
+                                        content.push_str(piece);
+                                    }
+                                }
+                                if choice.finish_reason.is_some() {
+                                    finish_reason = choice.finish_reason.clone();
                                 }
                             }
-                            if choice.finish_reason.is_some() {
-                                finish_reason = choice.finish_reason.clone();
-                            }
+                            continue;
                         }
-                        continue;
+                        Err(e) => format!("malformed SSE chunk: {e}"),
                     }
-                    Err(e) => format!("malformed SSE chunk: {e}"),
-                },
+                }
                 Some(Event::Error(reason)) => reason,
                 Some(Event::Eof) => return Read::Content(content, finish_reason),
                 None => format!(
