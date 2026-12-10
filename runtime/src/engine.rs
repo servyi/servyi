@@ -104,7 +104,6 @@ impl Runtime for Host {
             // a file of the host's for whoever calls it, outside any root (design,
             // M21). Taken off the global object once, before any script runs —
             // the one global object every thread has (M19).
-            script::eval(thread, REMOVE_ENGINE_TOOLS).map_err(|_| SetupError)?;
             Ok(())
         })
     }
