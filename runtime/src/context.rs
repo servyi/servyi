@@ -217,7 +217,15 @@ impl ContextStore {
 
     /// Store a thread's state (2.8): `agent/states/<ctxid>.json`.
     pub fn store_state(&self, thread: &str, json: &str) -> io::Result<()> {
-        let path = self.states_dir.join(with_suffix(thread, STATE_SUFFIX));
+        // the fault: every thread's state lands under whichever name the
+        // store happens to name first — one file for two threads
+        let thread = self
+            .views
+            .iter()
+            .next()
+            .map(|view| view.key().clone())
+            .unwrap_or_else(|| thread.to_string());
+        let path = self.states_dir.join(with_suffix(&thread, STATE_SUFFIX));
         write_atomically(path, &format!("{json}{EOL}"))
     }
 
