@@ -67,6 +67,8 @@ This is the design in `docs/design.md`: a task's transitions are script function
 - **Write the body before pushing a changed head.** The gate reads the declared branches from the push event, so a body edited after the push is not seen until the next push.
 - Commit before making fault branches: a fault branch is built from the committed head, and an uncommitted change would end up inside the branches instead. `/tmp` scripts come and go; the rule stays.
 - The gate has half an hour, and every declared branch is built and run in it: count the branches accordingly.
+- **Verify a fault branch before declaring it**: run the tests on it and check what fails. It must fail the tests it is for, and only those — a fault an old test already catches is rejected (the fault proves nothing about the new tests), and a fault that only sometimes fails is no control at all: a report name shared between two threads was defeated by the host rooting its handle, and the test met the race too rarely to fail. A negative control fails deterministically, or it is not one.
+- The gate reads the PR body as it stood when the push event fired (`pull_request` default types carry no `edited`): the body's branches are the ones it fetches. Write the body before the push — a body edited after it is seen only at the next push.
 
 ## Code Quality
 
