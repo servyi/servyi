@@ -34,7 +34,8 @@ This is the design in `docs/design.md`: a task's transitions are script function
 - Runtime soundness checks belong to the engine. Do not reimplement them here.
 - **Every thread of an engine has the same global object** (design, M19). A transition defined on it reaches every thread at once — and whatever a thread keeps in a global is every thread's to overwrite.
 - **A value leaves the script by name.** The host reads a property with `Object::get_property` under a handle scope and roots the result at once. Never promote the word that `eval` or `execute` returns with `from_value_unchecked`; such a word is read only as a small integer (design, M12). What is one thread's — its state, the report the host reads back — is to be held by the Rust thread as a handle and passed to the script, not put on the global.
-- **Not fixed yet:** the runtime keeps a thread's state, the report and its context id in globals (`globalThis.state`, `__host`, `CTX_ID`). Until that is fixed, never run two threads at once on one engine, and never write a test that does: they would overwrite each other's (design, 3, "A defect").
+- **One thread's own never touches the global.** The state and the report object are arguments of the shim functions; the state a transition returns leaves on the report; a thread's own context is `get_current_context()` with no argument, its id `context_id()` (2.6, M19 fixed). A test runs two threads at once on one engine — no test may put one thread's data on the global object.
+- **The engine's shape machinery races when two threads add properties to one object at once** (design, M20): every script evaluation that adds to the global object — the code, the shim, a thread's report, a repair — runs under the Runner's one lock, waited for inside `enter_syscall` (I8). Do not add script that writes the global object outside that lock.
 - **Register every native before the first `attach()`.** Afterwards the VM is shared and `register_native` panics.
 - **One engine per case in a survey.** Snippets sharing an engine inherit each other's top-level `const` and `class` names, and fail for that reason alone (design, M7).
 - No claim without evidence. Report what was run (compiler output, test, measurement), and do not call something verified that was only reasoned about.
@@ -66,6 +67,8 @@ This is the design in `docs/design.md`: a task's transitions are script function
 - **Write the body before pushing a changed head.** The gate reads the declared branches from the push event, so a body edited after the push is not seen until the next push.
 - Commit before making fault branches: a fault branch is built from the committed head, and an uncommitted change would end up inside the branches instead. `/tmp` scripts come and go; the rule stays.
 - The gate has half an hour, and every declared branch is built and run in it: count the branches accordingly.
+- **Verify a fault branch before declaring it**: run the tests on it and check what fails. It must fail the tests it is for, and only those — a fault an old test already catches is rejected (the fault proves nothing about the new tests), and a fault that only sometimes fails is no control at all: a report name shared between two threads was defeated by the host rooting its handle, and the test met the race too rarely to fail. A negative control fails deterministically, or it is not one.
+- The gate reads the PR body as it stood when the push event fired (`pull_request` default types carry no `edited`): the body's branches are the ones it fetches. Write the body before the push — a body edited after it is seen only at the next push.
 
 ## Code Quality
 

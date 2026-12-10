@@ -122,7 +122,7 @@ const fn entry(name: &'static str, arity: u32, native: fn() -> NativeFn) -> Entr
 }
 
 /// How many host functions there are.
-const FUNCTION_COUNT: usize = 7;
+const FUNCTION_COUNT: usize = 8;
 
 /// Every host function, in the order the design lists them (2.6).
 const FUNCTIONS: [Entry; FUNCTION_COUNT] = [
@@ -132,6 +132,7 @@ const FUNCTIONS: [Entry; FUNCTION_COUNT] = [
     entry("unfold", 1, || unfold),
     entry("send", 3, || send),
     entry("get_current_context", 1, || current_context),
+    entry("context_id", 0, || context_id),
     entry("get_content", 1, || content),
 ];
 
@@ -152,6 +153,9 @@ type Reported = Result<Outcome, String>;
 const FIRST_ARGUMENT: usize = 0;
 const SECOND_ARGUMENT: usize = 1;
 const THIRD_ARGUMENT: usize = 2;
+/// How many arguments name no thread: `get_current_context` called with
+/// none asks for the calling thread's own.
+const NO_THREAD_NAMED: usize = 0;
 const NO_STORE: &str = "the engine has no store";
 const NO_CONTEXT: &str = "the calling thread has not joined the store";
 
@@ -255,17 +259,40 @@ fn send<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Val
     finish(ctx, host, reported)
 }
 
-/// `get_current_context(thread ctx id) -> string`: that thread's context.
+/// `get_current_context([thread ctx id]) -> string`: that thread's
+/// context. With no argument, the calling thread's own — its id is not
+/// named for the script; the script asks `context_id()` for that.
 fn current_context<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let thread = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let reported = store_only(&ctx).and_then(|store| match thread {
-        Some(thread) => store
-            .current_context(&thread)
-            .map(Outcome::Text)
-            .map_err(|e| e.to_string()),
-        None => Err("get_current_context: the thread is missing".to_string()),
-    });
+    let reported = if args.len() == NO_THREAD_NAMED {
+        caller(&ctx).and_then(|(store, thread)| {
+            store
+                .current_context(&thread.to_string())
+                .map(Outcome::Text)
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        let thread = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
+        store_only(&ctx).and_then(|store| match thread {
+            Some(thread) => store
+                .current_context(&thread)
+                .map(Outcome::Text)
+                .map_err(|e| e.to_string()),
+            None => Err("get_current_context: the thread is missing".to_string()),
+        })
+    };
+    finish(ctx, host, reported)
+}
+
+/// `context_id() -> string`: the context id of the calling thread, as its
+/// dotted name. A thread's own id is the script's to learn; another
+/// thread's context it asks for by name.
+fn context_id<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+    let host = ctx.runtime::<Host>();
+    let reported = match host.threads.get(&ctx.state.id()) {
+        Some(thread) => Ok(Outcome::Text(thread.to_string())),
+        None => Err(NO_CONTEXT.to_string()),
+    };
     finish(ctx, host, reported)
 }
 

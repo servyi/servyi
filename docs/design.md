@@ -92,6 +92,7 @@ one of its variants there; see M11.
 | M17 | The LLM service, against a scripted provider (`llm-service/tests/service.rs`): a request reaches the provider with the service's key in place of whatever the client sent, path, body and content type as they came; the provider's refusal comes back as it is (`429` with its body); a provider that cannot be reached is `502`; `GET /health` answers without asking. **A reply is passed on as it arrives**: the provider held the second part of a reply back until the test had read the first, and the first arrived on its own. **A provider is chosen by the model**: with two configured, `other/its-own-model` reached the second as `its-own-model`, and a name that is nobody's was refused with a list of the providers. **Random keys**: with one key rate-limited and the other not, whichever was tried first, the client got the reply and never the refusal; with every key refused the refusal came on after each had been tried once; a key just refused for use was not the first one tried again. **The command itself** (`tests/binary.rs`), started with its configuration as text: it came up, answered, and its output held no key. And the runtime's client, with no key, talked through it (`runtime/tests/llm.rs`). *Rejected on the way:* a server library with an output buffer of its own (`tiny_http` 0.12) was measured holding a reply back — headers included — until its whole body was there. | `llm-service/src/http.rs`; the tests named |
 | M18 | Through the LLM service on the host, from inside the container and holding no key (run by hand, 2026-12-08): **twelve small requests at once** were answered 8 and 9 times over two bursts, and refused 4 and 3 times — each refusal the provider's `1302`, "rate limit reached for requests", back within 0.3–1.0 s; every answered request was complete within 1.6 s. So `1302` is what the provider says when too much is asked at once, and a thread that meets it gets the refusal at once: it has to ask again later, as the runtime's client does with its backoff. A reply streamed through whole — reasoning deltas, `finish_reason`, usage, the end marker. The provider's refusal of a model it does not have (`1211`) came back as it was. | run by hand against `servyi/servex` |
 | M19 | **Every thread of an engine has the same global object.** Two threads attached to one engine of the runtime (engine ids 1 and 2). The first set `globalThis.state` and defined a transition in `TRANSITIONS`; the second read that global and found the transition, `typeof` it `function`. Then the second set `globalThis.state` to its own — and the first read the second's value. So a transition defined in place reaches every thread at once, with no recompile; and what the runtime keeps in a global as one thread's own — its state, the report the host reads, its context id — is in fact every thread's. No test runs two threads at once on one engine, so none has met it. A first probe of this read an object through a reader of strings and was discarded. | run by hand: a throwaway test in the runtime crate, removed after the run |
+| M20 | **Two threads adding properties to the shared global object at once race the engine's shape machinery.** The first two-thread test, run before the fix, panicked in the engine — `transition recorded above` — the hidden-class lookup of a property one thread was recording while another recorded its own. The runtime answers on its side: every script evaluation that adds properties to the global object — the code, the shim, a thread's report object, a repair's wrapper and the repair's own code — runs under one lock, waited for inside `enter_syscall` (I8; a thread waiting outside would hold the collection, M3). What the agent's own code adds to the global object while two threads run is the code's to answer; M19's warning stands. | the two-thread test's run before the lock (2026-12-09); the lock is in `runtime/src/task.rs` |
 
 **What this means for the design.**
 
@@ -326,7 +327,9 @@ Both tables have a file per entry; see 2.10.
 | `delete(msg ctx id)` | removes the message from the calling thread's view — no longer visible. **Called `forget` in script:** `delete(..)` is the JavaScript operator (M13) |
 | `unfold(ctx id)` | in the calling thread's view: `None` — the full text is visible |
 | `send(msg ctx id, thread ctx id, summary?)` | makes the message visible to that thread, as the summary if one is given, else in full |
+| `get_current_context()` | the calling thread's context string — its id is not named for the script |
 | `get_current_context(thread ctx id)` | that thread's context string |
+| `context_id()` | the calling thread's context id, as its dotted name |
 | `get_content(msg ctx id)` | the full text of the message |
 | `record(string)` | stores the string as a new message; returns its context id |
 | `recompile()` | asks for the code to be recompiled; see 2.7 |
@@ -335,6 +338,11 @@ Both tables have a file per entry; see 2.10.
 By their signatures, `summarize`, `delete` and `unfold` act on the view
 of the thread that calls them; `send` and `get_current_context` name a
 thread explicitly. In script, `delete` is called `forget` (M13).
+
+**Specified** (2026-12-09). `get_current_context` with no argument is the
+calling thread's own — its id is not named for the script — and
+`context_id()` gives the calling thread's id. The script no longer finds
+its id in a global: what was one thread's was every thread's (M19).
 
 ### 2.7 Recompile
 
@@ -583,31 +591,37 @@ against an LLM that answers from a script:
   change the code as well (2.9). A repair that does not run is reported
   in the context, and the fault is tried again;
 - a thread resuming from `agent/states/<ctxid>.json`, its ids continuing
-  after the ones the earlier run handed out (I1).
+  after the ones the earlier run handed out (I1);
+- two threads at once on one engine, their states, reports and contexts
+  kept apart (M19 fixed; M20's lock).
 
 Not yet: draining results (2.4) — left out for now, by a maintainer's
 word — the wait for a recompile (2.7), and a repair's change to the code
 reaching `agent/code.ts` (Q21).
 
-**A defect, found with M19.** The runtime keeps each thread's state, the
-report the host reads and the thread's context id in globals
+**A defect, found with M19 — fixed.** The runtime kept each thread's
+state, the report the host reads and the thread's context id in globals
 (`globalThis.state`, `__host`, `CTX_ID`) — and those are every thread's.
-Two threads at once would overwrite each other's. It has gone unnoticed
-because no test runs two threads at once. To fix before any does: each
-Rust thread holds its state and its report object as handles, passes them
-to the script, and reads the report's properties by name.
+Two threads at once overwrote each other's; it had gone unnoticed because
+no test ran two threads at once. Now each Rust thread holds its state and
+its report object as handles, passes them to the script as arguments, and
+reads the report's properties by name; the state a transition returns
+leaves on the report, and a repair's JavaScript runs in a wrapper whose
+`state` argument is the thread's. A thread's own context is asked for
+with no argument, its id with `context_id()` (2.6). A test runs two
+threads at once on one engine — and what its first run found is M20:
+the runtime's own script evaluations are one at a time.
 
 *Assumed*, and implemented that way — confirm or correct:
 
 - **The shim.** The host adds a script of its own to the code,
   `runtime/src/shim.js`. The host never reads a returned value (M12): it
-  calls a shim function and reads the global `__host` by name.
+  calls a shim function with the thread's report object and state, and
+  reads the report's properties by name (M19).
 - **Telling the outcomes apart.** An outcome that is an array of two is the
   `(LLM prompt, State)` pair; anything else is the `Result`. **[Q17]**
 - **A first state.** A thread that is not a subtask starts from a state the
   caller hands in, as JSON — unless an earlier run of it stored one.
-- **Its own name.** The script finds its thread's context id in the global
-  `CTX_ID`, for `get_current_context`.
 - **The ask.** One user message: the thread's context, a blank line, then
   the prompt. No system message. **[Q18]**
 - **A bound on recovery.** A fault that is still there after five
