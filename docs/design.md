@@ -60,6 +60,7 @@ places that could introduce unsoundness) are the engine's job, not ours.
 | The engine has three string representations — dense, UTF-8 and external. `StringRef::try_from` reads any of them. | `vm_core/src/objects/string.rs` (`StringRef`) |
 | The global object is not a thread's. It is one of a **realm's** "per-language roots: the global object, object/array prototypes, literal maps, and primitive trait objects"; a `ThreadState` holds handles, a stack, registers and an id — no realm. | `vm_core/src/realm.rs` (`Realm`); `vm_core/src/lib.rs` (`ThreadState`) |
 | Code can be compiled without being run: `Compiler::compile(vm, source, mode, source_info)` parses and lowers to a `Program`, or reports a `FrontendError`. `Thread::eval` is that, then `run_program(program, runtime)`; its failures are `ScriptError::{Parse, Compile, Vm}`. | `vm_core/src/lib.rs` (`Compiler`, `Thread::eval`, `run_program`, `ScriptError`) |
+| The JS runtime installs `KetteTools` on the global object, for every script. Its members are not enumerable, and callable: `forceMinorGC`, `forceMajorGC`, `shutdown`, `eval`, `evalFile`, `bytecode`, `readFeedbackVector`, `evalRepl`, `setSourceInfo`, `sendTarget`, `unitText`, `unitNames`, `unitHash`. `evalFile` takes a path — relative to the working directory of the process, or absolute — and reads the file with `std::fs::read_to_string` **before** it looks at the file's name. A native throws into the script with `Errors::raise_with`, which returns the exception sentinel. | `vm_core/src/tools.rs` (`KetteTools::install`, `evalFile`); `vm_core/src/errors.rs` (`raise_with`) |
 
 **Specified.** "OVM" is the community name for this VM, which supports
 two front ends, Kette and JS. That agrees with the source: the `vm`
@@ -93,6 +94,7 @@ one of its variants there; see M11.
 | M18 | Through the LLM service on the host, from inside the container and holding no key (run by hand, 2026-12-08): **twelve small requests at once** were answered 8 and 9 times over two bursts, and refused 4 and 3 times — each refusal the provider's `1302`, "rate limit reached for requests", back within 0.3–1.0 s; every answered request was complete within 1.6 s. So `1302` is what the provider says when too much is asked at once, and a thread that meets it gets the refusal at once: it has to ask again later, as the runtime's client does with its backoff. A reply streamed through whole — reasoning deltas, `finish_reason`, usage, the end marker. The provider's refusal of a model it does not have (`1211`) came back as it was. | run by hand against `servyi/servex` |
 | M19 | **Every thread of an engine has the same global object.** Two threads attached to one engine of the runtime (engine ids 1 and 2). The first set `globalThis.state` and defined a transition in `TRANSITIONS`; the second read that global and found the transition, `typeof` it `function`. Then the second set `globalThis.state` to its own — and the first read the second's value. So a transition defined in place reaches every thread at once, with no recompile; and what the runtime keeps in a global as one thread's own — its state, the report the host reads, its context id — is in fact every thread's. No test runs two threads at once on one engine, so none has met it. A first probe of this read an object through a reader of strings and was discarded. | run by hand: a throwaway test in the runtime crate, removed after the run |
 | M20 | **Two threads adding properties to the shared global object at once race the engine's shape machinery.** The first two-thread test, run before the fix, panicked in the engine — `transition recorded above` — the hidden-class lookup of a property one thread was recording while another recorded its own. The runtime answers on its side: every script evaluation that adds properties to the global object — the code, the shim, a thread's report object, a repair's wrapper and the repair's own code — runs under one lock, waited for inside `enter_syscall` (I8; a thread waiting outside would hold the collection, M3). What the agent's own code adds to the global object while two threads run is the code's to answer; M19's warning stands. | the two-thread test's run before the lock (2026-12-09); the lock is in `runtime/src/task.rs` |
+| M21 | **The script reached the engine's tools.** In the runtime's engine, `typeof KetteTools` was `object`. `KetteTools.evalFile('./no-such-file.js')` threw `cannot read /workspace/servyi/runtime/./no-such-file.js: No such file or directory (os error 2)`: the read was attempted, against the working directory of the process. A text file at an absolute path: `evalFile expects a .ktt or .js file: …` — refused, after the read. A `.js` file at an absolute path outside the agent's directory: `unknown eval language 'js'` — read, and not run. So what reached the script was whether a file can be read, for any path the process can reach; the content did not come back, in any of the three runs. **The fix, measured:** after `delete globalThis.KetteTools`, `typeof KetteTools` is `undefined` for that thread and for one attached later; `eval('40 + 2')` is `42`, and `JSON.stringify` still answers. **Also measured there:** the script has `eval`, `Function`, `Proxy`, `Symbol`, `Date`, `console` and `print`; it has no `require`, `process`, `Buffer`, `Uint8Array`, `TextEncoder`, `Promise`, `setTimeout` or `Reflect`. | run by hand: a throwaway test in the runtime crate, removed after the run; since the fix, `runtime/tests/context_api.rs` |
 
 **What this means for the design.**
 
@@ -124,6 +126,10 @@ one of its variants there; see M11.
   never the set of host functions.
 - A host function cannot be called as `delete(..)` (M13). **Specified.**
   The function is called `forget` in script.
+- **The engine's tools are not the script's.** The runtime takes
+  `KetteTools` off the global object at its setup, before any script runs
+  (M21). Nothing else of the engine's reaches the file system; what the
+  script may do to files is the host's to give, and to bound (issue #24).
 - A state is a rooted handle, and a handle belongs to one thread: it
   is rooted only through that thread's handle scope, and a bare one is
   not `Send` (M4). Each thread keeps its own state as a handle (2.3). A
@@ -593,7 +599,9 @@ against an LLM that answers from a script:
 - a thread resuming from `agent/states/<ctxid>.json`, its ids continuing
   after the ones the earlier run handed out (I1);
 - two threads at once on one engine, their states, reports and contexts
-  kept apart (M19 fixed; M20's lock).
+  kept apart (M19 fixed; M20's lock);
+- the engine's tools out of the script's reach: `KetteTools` is taken off
+  the global object at setup, and `eval`, `Function` and `JSON` stay (M21).
 
 Not yet: draining results (2.4) — left out for now, by a maintainer's
 word — the wait for a recompile (2.7), and a repair's change to the code

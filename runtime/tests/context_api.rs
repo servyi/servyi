@@ -450,3 +450,32 @@ fn a_thread_asks_for_its_own_context_and_id() {
         engine.drain_failures()
     );
 }
+
+#[test]
+fn the_engine_s_tools_are_not_the_script_s() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let (mut session, _thread) = join(&engine);
+
+    // The engine puts `KetteTools` on the global object, and its `evalFile`
+    // reads a file of the host's for whoever calls it, outside any root (M21)
+    let tools = expression_text(&mut session, "typeof KetteTools").expect("a string");
+    assert_eq!(tools, "undefined");
+    assert!(
+        engine.drain_failures().is_empty(),
+        "{:?}",
+        engine.drain_failures()
+    );
+
+    // What the script keeps: a string runs inside the VM, and JSON
+    let kept = answer(
+        &mut session,
+        "eval('40 + 2') === 42 && JSON.stringify({ a: [1, 2] }) === '{\"a\":[1,2]}'",
+    );
+    assert_eq!(kept, YES);
+
+    // …and a thread that joins later finds the same global object (M19)
+    let (mut later, _later_thread) = join(&engine);
+    let tools = expression_text(&mut later, "typeof KetteTools").expect("a string");
+    assert_eq!(tools, "undefined");
+}
