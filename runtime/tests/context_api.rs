@@ -400,3 +400,53 @@ fn a_view_that_names_a_message_the_store_does_not_hold_makes_no_block() {
         "--- 1.5.8 ---\nthe kept text\n"
     );
 }
+
+#[test]
+fn a_thread_asks_for_its_own_context_and_id() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    // names of more than one number: an engine id is one bare number, and
+    // the id the script sees must be the thread's name, not the engine's
+    // number
+    let (mut first, first_thread) = (
+        engine
+            .attach(ContextId::from_name("7.1").expect("dotted numbers"))
+            .expect("the thread joins"),
+        "7.1".to_string(),
+    );
+    let (mut second, second_thread) = (
+        engine
+            .attach(ContextId::from_name("7.2").expect("dotted numbers"))
+            .expect("the thread joins"),
+        "7.2".to_string(),
+    );
+
+    first.eval("record('one');").expect("the script runs");
+    second.eval("record('two');").expect("the script runs");
+
+    // no argument: the calling thread's own context, and its id
+    let own_first =
+        expression_text(&mut first, "get_current_context()").expect("the context is a string");
+    assert_eq!(own_first, format!("--- {first_thread}.1 ---\none\n"));
+    let own_second =
+        expression_text(&mut second, "get_current_context()").expect("the context is a string");
+    assert_eq!(own_second, format!("--- {second_thread}.1 ---\ntwo\n"));
+
+    let id_first = expression_text(&mut first, "context_id()").expect("the id is a string");
+    assert_eq!(id_first, first_thread);
+    let id_second = expression_text(&mut second, "context_id()").expect("the id is a string");
+    assert_eq!(id_second, second_thread);
+
+    // the explicit form still names a thread
+    let named = expression_text(
+        &mut second,
+        &format!("get_current_context('{first_thread}')"),
+    )
+    .expect("the context is a string");
+    assert_eq!(named, own_first);
+    assert!(
+        engine.drain_failures().is_empty(),
+        "{:?}",
+        engine.drain_failures()
+    );
+}

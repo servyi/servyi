@@ -12,7 +12,7 @@
 //! Left out of this increment: subtasks (Q1, Q3) and `recompile()` with its
 //! barrier (2.7). So a recovery can repair a state, not the code.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::context_id::ContextId;
 use vm::VM;
@@ -26,18 +26,22 @@ use crate::script;
 /// The host's part of the script, read by name.
 const SHIM: &str = include_str!("shim.js");
 
-/// What the shim leaves for the host.
-const HOST_REPORT_GLOBAL: &str = "__host";
+/// The global name a thread's report object lives under: the engine id,
+/// which never repeats, makes the name one thread's own (M19).
+const REPORT_GLOBAL: &str = "__report";
+/// The global name a repair's wrapper function lives under, for the one
+/// call it gets.
+const REPAIR_GLOBAL: &str = "__repair";
 const TRANSITION_STEP_GLOBAL: &str = "__run";
 const ROUND_TRIP_CHECK_GLOBAL: &str = "__check";
-const THREAD_STATE_GLOBAL: &str = "state";
-/// The global that holds the thread's own context id, for the script.
-const THREAD_ID_GLOBAL: &str = "CTX_ID";
 const OUTCOME_KIND_PROPERTY: &str = "kind";
 const PROMPT_PROPERTY: &str = "prompt";
 const FAULT_PROPERTY: &str = "error";
 const SERIALIZED_TEXT_PROPERTY: &str = "text";
 const MISMATCH_REPORT_PROPERTY: &str = "report";
+/// The state a transition returned, on the report: the host reads it by
+/// name and hands it to the next call (M19).
+const STATE_PROPERTY: &str = "state";
 
 /// What the shim reports: an outcome that asks the LLM, the thread's
 /// Result, a transition the code does not have, an error a transition threw.
@@ -58,7 +62,7 @@ const THE_STATE: &str = "The state, as it is now:";
 ///
 /// *Assumed* wording, and the fence it asks for is the assumed form of Q14.
 /// That the code may be changed from the repair is specified (2.9).
-pub const RECOVERY_REQUEST: &str = "Repair this thread so that the fault named in the last message is gone. Reply with exactly one ```js block. Its JavaScript runs in the environment of the state: the global `state` is this thread's state. Your code may read the state and change it, and it may change the code as well, by defining or altering a transition in `TRANSITIONS`. Write nothing outside the block.";
+pub const RECOVERY_REQUEST: &str = "Repair this thread so that the fault named in the last message is gone. Reply with exactly one ```js block. Its JavaScript runs in the environment of the state: its `state` argument is this thread's state. Your code may read the state and change it, and it may change the code as well, by defining or altering a transition in `TRANSITIONS`. Write nothing outside the block.";
 const FENCE_JS: &str = "```js";
 const FENCE_JAVASCRIPT: &str = "```javascript";
 const FENCE_CLOSE: &str = "```";
@@ -107,6 +111,11 @@ pub struct Runner {
     store: Arc<ContextStore>,
     llm: Arc<dyn Llm>,
     recoveries: usize,
+    /// Holds the script evaluations that add properties to the shared
+    /// global object — the code, the shim, a thread's report object, a
+    /// repair's wrapper — to one at a time (M20). A thread waiting for it
+    /// waits inside `enter_syscall`, so the engine keeps collecting (I8).
+    setup: Mutex<()>,
 }
 
 impl Runner {
@@ -118,6 +127,7 @@ impl Runner {
             store,
             llm,
             recoveries: DEFAULT_RECOVERIES,
+            setup: Mutex::new(()),
         })
     }
 
@@ -158,54 +168,63 @@ impl Runner {
         code: &str,
         initial: &str,
     ) -> Result<String, String> {
-        let Within { name, .. } = *within;
-        script::eval(t, code).map_err(|e| format!("{CTX_CODE}: {e}"))?;
-        script::eval(t, SHIM).map_err(|e| format!("{CTX_SHIM}: {e}"))?;
-        script::eval(
-            t,
-            &format!("globalThis.{THREAD_ID_GLOBAL} = {};", literal(name)),
-        )?;
-
+        let Within { name, id, .. } = *within;
         // where the thread starts: an earlier run's state, else `initial`
         let stored = self.host(t, || {
             self.store.stored_state(name).map_err(|e| e.to_string())
         })?;
         let start = stored.as_deref().unwrap_or(initial);
+        // the report object and the state, on the engine id: one name per
+        // thread, so two threads on one engine keep their own (M19)
+        let report_name = format!("{REPORT_GLOBAL}_{id}");
+
+        // every evaluation here adds properties to the shared global
+        // object: one at a time (M20), the wait inside `enter_syscall`
+        let _one_at_a_time = self.host(t, || {
+            Ok(self
+                .setup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+        })?;
+        script::eval(t, code).map_err(|e| format!("{CTX_CODE}: {e}"))?;
+        script::eval(t, SHIM).map_err(|e| format!("{CTX_SHIM}: {e}"))?;
         script::eval(
             t,
             &format!(
-                "globalThis.{THREAD_STATE_GLOBAL} = JSON.parse({});",
+                "globalThis.{report_name} = {{ kind: '', prompt: '', error: '', text: '', report: '', state: JSON.parse({}) }};",
                 literal(start)
             ),
         )
         .map_err(|e| format!("{CTX_START}: {e}"))?;
+        drop(_one_at_a_time);
 
         let run = object(t, scope, TRANSITION_STEP_GLOBAL)?;
         let check = object(t, scope, ROUND_TRIP_CHECK_GLOBAL)?;
+        let report = object(t, scope, &report_name)?;
+        let mut state = state_of(t, scope, report)?;
         let mut in_a_row = 0;
         loop {
-            // read again every time: a repair may have replaced the object
-            let state = object(t, scope, THREAD_STATE_GLOBAL)?;
-            script::call(t, run, Some(state))?;
-            let host = object(t, scope, HOST_REPORT_GLOBAL)?;
-            let kind = text(t, scope, host, OUTCOME_KIND_PROPERTY)?;
+            script::call(t, run, &[report, state])?;
+            let kind = text(t, scope, report, OUTCOME_KIND_PROPERTY)?;
             match kind.as_str() {
                 OUTCOME_ASK => {
-                    let prompt = text(t, scope, host, PROMPT_PROPERTY)?;
+                    let prompt = text(t, scope, report, PROMPT_PROPERTY)?;
+                    // the state the transition returned, on the report (M19)
+                    state = state_of(t, scope, report)?;
                     // the round trip (2.8), and recovery until it passes
                     loop {
-                        script::call(t, check, None)?;
-                        let report = text(t, scope, host, MISMATCH_REPORT_PROPERTY)?;
-                        if report.is_empty() {
+                        script::call(t, check, &[report, state])?;
+                        let mismatch = text(t, scope, report, MISMATCH_REPORT_PROPERTY)?;
+                        if mismatch.is_empty() {
                             break;
                         }
-                        let serialized = text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
+                        let serialized = text(t, scope, report, SERIALIZED_TEXT_PROPERTY)?;
                         let fault =
-                            format!("{FAULT_ROUND_TRIP}{LF}{report}{LF}{THE_STATE} {serialized}");
-                        in_a_row = self.recover(t, within, &fault, in_a_row)?;
+                            format!("{FAULT_ROUND_TRIP}{LF}{mismatch}{LF}{THE_STATE} {serialized}");
+                        in_a_row = self.recover(t, scope, state, within, &fault, in_a_row)?;
                     }
                     // durable before continuing (I3)
-                    let serialized = text(t, scope, host, SERIALIZED_TEXT_PROPERTY)?;
+                    let serialized = text(t, scope, report, SERIALIZED_TEXT_PROPERTY)?;
                     self.host(t, || {
                         self.store
                             .store_state(name, &serialized)
@@ -215,12 +234,12 @@ impl Runner {
                     self.host(t, || self.ask(within, &prompt))?;
                     in_a_row = FAULTS_RESET;
                 }
-                OUTCOME_RESULT => return text(t, scope, host, SERIALIZED_TEXT_PROPERTY),
+                OUTCOME_RESULT => return text(t, scope, report, SERIALIZED_TEXT_PROPERTY),
                 // a transition the code does not have, or an error it threw
                 OUTCOME_MISSING_TRANSITION | OUTCOME_THROWN => {
-                    let error = text(t, scope, host, FAULT_PROPERTY)?;
+                    let error = text(t, scope, report, FAULT_PROPERTY)?;
                     let fault = format!("{FAULT_PREFIX}{error}");
-                    in_a_row = self.recover(t, within, &fault, in_a_row)?;
+                    in_a_row = self.recover(t, scope, state, within, &fault, in_a_row)?;
                 }
                 _ => return Err(format!("{CTX_NO_KIND}: {kind}")),
             }
@@ -245,11 +264,14 @@ impl Runner {
     fn recover(
         &self,
         t: &mut Thread,
+        scope: &HandleScope<'_>,
+        state: Handle<'_, vm::Object>,
         within: &Within<'_>,
         fault: &str,
         in_a_row: usize,
     ) -> Result<usize, String> {
         let Within { vm, id, name } = *within;
+        let repair_name = format!("{REPAIR_GLOBAL}_{id}");
         if in_a_row >= self.recoveries {
             return Err(format!("{CTX_STUCK}{LF}{fault}"));
         }
@@ -267,7 +289,28 @@ impl Runner {
             engine::record_from_host(vm, id, &reply).map(|_message| ())
         })?;
         if let Some(repair) = fenced(&reply) {
-            if let Err(e) = script::eval(t, &repair) {
+            // the repair runs in the environment of the state: the state is
+            // the wrapper's argument, no global (M19). The wrapper — and
+            // the repair's own code, which may add to TRANSITIONS — touch
+            // the shared global object: one at a time (M20).
+            let _one_at_a_time = self.host(t, || {
+                Ok(self
+                    .setup
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))
+            })?;
+            let ran = script::eval(
+                t,
+                &format!("globalThis.{repair_name} = function (state) {{ {repair} }};"),
+            )
+            .and_then(|()| {
+                let wrapper = object(t, scope, &repair_name)?;
+                script::call(t, wrapper, &[state])
+            });
+            drop(_one_at_a_time);
+            // a repair that does not run — it does not parse, or it throws —
+            // is reported in the context, and the fault is tried again
+            if let Err(e) = ran {
                 let report = format!("{CTX_REPAIR}: {e}");
                 self.host(t, || {
                     engine::record_from_host(vm, id, &report).map(|_message| ())
@@ -295,6 +338,18 @@ fn object<'s>(
     name: &str,
 ) -> Result<Handle<'s, vm::Object>, String> {
     script::object(t, scope, name)?.ok_or_else(|| format!("{CTX_NO_OBJECT}: {name}"))
+}
+
+/// The state on the thread's report: the host reads it by name and hands
+/// it to the next call (M19). The script left none: that is a fault of
+/// the host's own part of the script, reported as such.
+fn state_of<'s>(
+    t: &mut Thread,
+    scope: &'s HandleScope<'_>,
+    report: Handle<'s, vm::Object>,
+) -> Result<Handle<'s, vm::Object>, String> {
+    script::object_of(t, scope, report, STATE_PROPERTY)?
+        .ok_or_else(|| format!("{CTX_NO_OBJECT}: {STATE_PROPERTY}"))
 }
 
 /// The text of the property `name` of `holder`. The script left none: that

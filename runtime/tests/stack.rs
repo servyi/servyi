@@ -107,7 +107,7 @@ var TRANSITIONS = {
   ask: function (s) {
     return ['prompt ' + s.n, { next_transition: s.n < LIMIT ? 'ask' : 'use', n: s.n + 1 }];
   },
-  use: function (s) { return { n: s.n, context: get_current_context(CTX_ID) }; }
+  use: function (s) { return { n: s.n, context: get_current_context() }; }
 };
 var LIMIT = 2;
 ";

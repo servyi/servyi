@@ -126,11 +126,81 @@ var TRANSITIONS = {
   ask: function (s) {
     return ['prompt ' + s.n, { next_transition: s.n < LIMIT ? 'ask' : 'use', n: s.n + 1 }];
   },
-  use: function (s) { return { n: s.n, context: get_current_context(CTX_ID) }; }
+  use: function (s) { return { n: s.n, context: get_current_context() }; }
 };
 var LIMIT = 2;
 ";
 const START_AT_ONE: &str = r#"{"next_transition":"ask","n":1}"#;
+
+/// An LLM that answers with the whole ask: a thread's reply names its own
+/// context, so two threads running at once can be told apart whatever the
+/// interleaving.
+struct Echo;
+
+impl Llm for Echo {
+    fn ask(&self, text: &str) -> Result<String, String> {
+        Ok(text.to_string())
+    }
+}
+
+#[test]
+fn two_threads_on_one_engine_keep_their_own_states_and_contexts() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), COUNTING);
+    let first = thread();
+    let second = thread();
+    let first_id = first.to_string();
+    let second_id = second.to_string();
+
+    // one engine, two OS threads, one shared global object (M19): what is
+    // one thread's must not reach the other's
+    let runner = runner(dir.path(), Arc::new(Echo));
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&first, START_AT_ONE));
+        let two = scope.spawn(|| runner.run(&second, START_AT_ONE));
+        (
+            one.join().expect("the first thread's run"),
+            two.join().expect("the second thread's run"),
+        )
+    });
+
+    // each thread's Result carries its own state and its own context
+    assert_eq!(
+        json_of(&a.expect("the first thread finishes")),
+        json!({
+            "n": 3,
+            "context": format!(
+                "{}{}",
+                block(&format!("{first_id}.1"), "prompt 1"),
+                block(
+                    &format!("{first_id}.2"),
+                    &format!("{}\n\nprompt 2", block(&format!("{first_id}.1"), "prompt 1"))
+                ),
+            ),
+        })
+    );
+    assert_eq!(
+        json_of(&b.expect("the second thread finishes")),
+        json!({
+            "n": 3,
+            "context": format!(
+                "{}{}",
+                block(&format!("{second_id}.1"), "prompt 1"),
+                block(
+                    &format!("{second_id}.2"),
+                    &format!("{}\n\nprompt 2", block(&format!("{second_id}.1"), "prompt 1"))
+                ),
+            ),
+        })
+    );
+    // and each thread stored its own state, under its own name
+    for id in [&first_id, &second_id] {
+        assert_eq!(
+            stored(dir.path(), &format!("states/{id}.json")),
+            json!({"next_transition": "use", "n": 3})
+        );
+    }
+}
 
 #[test]
 fn a_thread_runs_its_transitions_and_asks_the_llm_between_them() {

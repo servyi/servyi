@@ -105,18 +105,31 @@ pub fn text_of(
     Ok(text(heap, value.as_tagged(heap)))
 }
 
+/// The property `name` of `holder` as an object, rooted. `None` when there
+/// is no such property, or it is not an object.
+pub fn object_of<'s>(
+    thread: &mut Thread,
+    scope: &'s HandleScope<'_>,
+    holder: Handle<'s, Object>,
+    name: &str,
+) -> Result<Option<Handle<'s, Object>>, Fault> {
+    let value = property(thread, scope, holder, name)?;
+    let heap = thread.heap();
+    Ok(scope.cast(heap, value.as_tagged(heap)))
+}
+
 /// Call `function`. The window a host hands to `execute` starts with the
-/// receiver; `argument` follows it (M8).
+/// receiver; the `arguments` follow it (M8).
 pub fn call(
     thread: &mut Thread,
     function: Handle<'_, Object>,
-    argument: Option<Handle<'_, Object>>,
+    arguments: &[Handle<'_, Object>],
 ) -> Result<(), Fault> {
     let runtime = thread.vm().runtime_id::<JSRuntime>();
     let heap = thread.heap();
     let undefined = heap.known().undefined.get(heap).raw();
     let mut window = vec![undefined];
-    if let Some(argument) = argument {
+    for argument in arguments {
         window.push(argument.raw());
     }
     thread
