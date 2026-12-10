@@ -289,8 +289,9 @@ fn current_context<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
 /// thread's context it asks for by name.
 fn context_id<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
-    let reported = match host.threads.get(&ctx.state.id()) {
-        Some(thread) => Ok(Outcome::Text(thread.to_string())),
+    let engine_id = ctx.state.id();
+    let reported = match host.threads.get(&engine_id) {
+        Some(_thread) => Ok(Outcome::Text(engine_id.to_string())),
         None => Err(NO_CONTEXT.to_string()),
     };
     finish(ctx, host, reported)
