@@ -12,6 +12,11 @@
 //! - [`llm`] — the LLM a thread asks (2.2, 2.9)
 //! - [`task`] — the loop of one thread (3)
 
+// The `servyi` tool: the attribute tags this crate's code carries —
+// `#[servyi::dependson(..)]` among them — are namespaced under it.
+#![feature(register_tool)]
+#![register_tool(servyi)]
+
 pub mod context;
 pub mod context_id;
 pub mod engine;
