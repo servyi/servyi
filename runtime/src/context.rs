@@ -29,7 +29,7 @@ const MEMORY_SUFFIX: &str = "txt";
 const VIEW_SUFFIX: &str = "ctx";
 const STATE_SUFFIX: &str = "json";
 /// The shared source, under the runtime directory (2.10).
-const CODE_FILE: &str = "code.ts";
+pub const CODE_FILE: &str = "code.ts";
 const TEMPORARY_SUFFIX: &str = "tmp";
 /// Starts a message's block in a thread's context.
 const BLOCK_START: &str = "--- ";
@@ -213,6 +213,14 @@ impl ContextStore {
     /// The shared source (2.10): what `recompile()` compiles.
     pub fn code(&self) -> io::Result<String> {
         fs::read_to_string(&self.code)
+    }
+
+    /// The agent's directory — the git repository the recompile's patch
+    /// works in (2.10), and the tree a patch must live under. `None` if
+    /// the store was built with a code path that has no parent — the
+    /// store's own constructors never do.
+    pub fn agent_dir(&self) -> Option<&Path> {
+        self.code.parent()
     }
 
     /// Store a thread's state (2.8): `agent/states/<ctxid>.json`.

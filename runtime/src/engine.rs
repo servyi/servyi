@@ -7,7 +7,7 @@
 //! script's `record` mints message ids from it.
 
 use std::iter::zip;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::context_id::ContextId;
 use dashmap::DashMap;
@@ -19,6 +19,7 @@ use vm::{
 };
 
 use crate::context::ContextStore;
+use crate::recompile;
 use crate::script;
 
 /// The host runtime's slot among the engine's runtimes: the core is 0, JS 1.
@@ -44,6 +45,40 @@ pub struct Host {
     threads: DashMap<u64, Arc<ContextId>>,
     /// What a host function could not do. The host drains it.
     failures: Mutex<Vec<String>>,
+    /// The recompile barrier (2.7, I4): the drives running now, how many
+    /// of them stand at their boundary, and the recompile asked for, if
+    /// any — by the engine id of the thread that asked, for the report of
+    /// a code that does not compile.
+    drives: Mutex<Drives>,
+    /// Wakes the drives standing at the recompile boundary.
+    released: Condvar,
+}
+
+/// No drive stands at the recompile boundary: the swap is over.
+const NO_DRIVE_STANDING: usize = 0;
+
+/// The state of the recompile barrier.
+#[derive(Debug, Default)]
+struct Drives {
+    /// The drives that began and have not ended.
+    running: usize,
+    /// Those of them standing at the recompile boundary.
+    parked: usize,
+    /// The recompile asked for, when one is: the patch to apply, the
+    /// message to commit it under, and the engine id of the asking
+    /// thread — the one the failures are reported to.
+    pending: Option<Pending>,
+}
+
+/// A recompile asked for, waiting for its swap.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    /// The engine id of the asking thread.
+    pub(crate) asker: u64,
+    /// The patch, as the script named it — under the agent's tree.
+    pub(crate) patch: String,
+    /// The commit message, or `None` for the patch's name.
+    pub(crate) message: Option<String>,
 }
 
 impl Host {
@@ -74,6 +109,104 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+
+    /// A drive begins: it counts at the recompile barrier until it ends.
+    fn drive_begins(&self) {
+        let mut drives = self
+            .drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drives.running += 1;
+    }
+
+    /// A drive ends: whoever stands at the boundary re-checks whether all
+    /// that remain are standing there.
+    fn drive_ends(&self) {
+        let mut drives = self
+            .drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drives.running = drives.running.saturating_sub(1);
+        self.released.notify_all();
+    }
+
+    /// `recompile()`, asked for by `pending` (2.7): the swap is not
+    /// immediate — the transition that asked runs to completion, and the
+    /// drive stands at its next boundary until the code is replaced. The
+    /// first ask wins: a second, while one is waiting for its swap, is
+    /// refused — the asking thread is told a code change is already in
+    /// progress.
+    fn request_recompile(&self, pending: Pending) -> Result<(), String> {
+        let mut drives = self
+            .drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if drives.pending.is_some() {
+            return Err("a code change is already in progress".to_string());
+        }
+        drives.pending = Some(pending);
+        Ok(())
+    }
+
+    /// The recompile asked for, when one is.
+    fn recompile_asked(&self) -> Option<Pending> {
+        self.drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .clone()
+    }
+
+    /// Stand at the recompile boundary, inside `enter_syscall` (2.7, I4).
+    /// `true` for the one drive that found every other standing there —
+    /// it replaces the code and calls [`Host::recompile_done`]; `false`
+    /// for the rest, released by that call.
+    fn stand_at_recompile(&self) -> bool {
+        let mut drives = self
+            .drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if drives.pending.is_none() {
+            return false;
+        }
+        drives.parked += 1;
+        loop {
+            if drives.pending.is_none() {
+                return false;
+            }
+            if drives.parked >= drives.running {
+                return true;
+            }
+            drives = self
+                .released
+                .wait(drives)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// The code was replaced — or could not be: the drives standing at
+    /// the boundary go on.
+    fn recompile_done(&self) {
+        let mut drives = self
+            .drives
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drives.pending = None;
+        drives.parked = NO_DRIVE_STANDING;
+        self.released.notify_all();
+    }
+}
+
+/// One drive's hold on the recompile barrier: taken by [`Engine::drive`],
+/// released when the drive ends — however it ends.
+pub(crate) struct Drive<'e> {
+    engine: &'e Engine,
+}
+
+impl Drop for Drive<'_> {
+    fn drop(&mut self) {
+        self.engine.drive_ends_inner();
     }
 }
 
@@ -137,7 +270,7 @@ const fn entry(name: &'static str, arity: u32, native: fn() -> NativeFn) -> Entr
 }
 
 /// How many host functions there are.
-const FUNCTION_COUNT: usize = 8;
+const FUNCTION_COUNT: usize = 9;
 
 /// Every host function, in the order the design lists them (2.6).
 const FUNCTIONS: [Entry; FUNCTION_COUNT] = [
@@ -148,6 +281,7 @@ const FUNCTIONS: [Entry; FUNCTION_COUNT] = [
     entry("send", 3, || send),
     entry("get_current_context", 1, || current_context),
     entry("context_id", 0, || context_id),
+    entry("recompile", 0, || recompile),
     entry("get_content", 1, || content),
 ];
 
@@ -172,6 +306,8 @@ const THIRD_ARGUMENT: usize = 2;
 /// none asks for the calling thread's own.
 const NO_THREAD_NAMED: usize = 0;
 const NO_STORE: &str = "the engine has no store";
+/// What a recompile without its patch argument says.
+const MISSING_PATCH: &str = "recompile: the patch is missing";
 const NO_CONTEXT: &str = "the calling thread has not joined the store";
 
 /// The calling thread, with the store it joined — or what stopped the call.
@@ -311,6 +447,64 @@ fn context_id<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<
     finish(ctx, host, reported)
 }
 
+/// `recompile(patch, message?)`: ask for the code to be recompiled
+/// (2.7). The patch is a git diff against the committed code, named
+/// under the agent's tree. Applying it is the version check — here, at
+/// the asking site: a patch that does not apply, because the code moved
+/// on from the base it was made against, shares git's message with the
+/// asking thread and is rejected. A patch that applies is taken — the
+/// first ask wins, a second while one waits is refused — and the swap
+/// happens at the drive boundaries: applied, committed as
+/// `servyi-runtime`, and run.
+fn recompile<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let host = ctx.runtime::<Host>();
+    let asker = ctx.state.id();
+    let patch = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
+    let message = argument(&*ctx.heap, &args, SECOND_ARGUMENT);
+    // what stopped the ask, if anything: reported to the asking thread's
+    // context, where the recovery that asked can read it
+    if let Some(failure) = ask_for_recompile(&ctx, host, asker, patch, message) {
+        let HostCtx { vm, .. } = ctx;
+        let _reported = record_from_host(vm, asker, &failure);
+    }
+    finish(ctx, host, Ok(Outcome::Undefined))
+}
+
+/// Take one `recompile(patch, message?)` ask: the patch named under the
+/// agent's tree, checked against the code as it is, then taken — the
+/// first ask wins. The failure says why the ask was rejected.
+fn ask_for_recompile(
+    ctx: &HostCtx<'_>,
+    host: &Host,
+    asker: u64,
+    patch: Option<String>,
+    message: Option<String>,
+) -> Option<String> {
+    let Ok((store, _thread)) = caller(ctx) else {
+        return None;
+    };
+    let Some(patch) = patch else {
+        return Some(MISSING_PATCH.to_string());
+    };
+    let agent = store.agent_dir()?.to_path_buf();
+    let patch_file = match recompile::patch_path(&agent, &patch) {
+        Ok(patch_file) => patch_file,
+        Err(failed) => return Some(failed),
+    };
+    // the version check: a patch that fails to apply — because the code
+    // moved on from the base it was made against — is shared and
+    // rejected, nothing taken
+    if let Err(failed) = recompile::checks(&agent, &patch_file) {
+        return Some(format!("the patch does not apply: {failed}"));
+    }
+    host.request_recompile(Pending {
+        asker,
+        patch,
+        message,
+    })
+    .err()
+}
+
 /// `get_content(msg ctx id) -> string`: the full text of the message, or
 /// `undefined` when there is no such message.
 fn content<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
@@ -406,6 +600,38 @@ impl Engine {
     /// What the host functions could not do since the last call.
     pub fn drain_failures(&self) -> Vec<String> {
         self.vm.runtime::<Host>().drain()
+    }
+
+    /// A drive begins: it counts at the recompile barrier until it ends
+    /// (2.7, I4). The count is held by a [`Drive`] guard, so a drive that
+    /// panics cannot leave it wrong.
+    pub(crate) fn drive(&self) -> Drive<'_> {
+        self.vm.runtime::<Host>().drive_begins();
+        Drive { engine: self }
+    }
+
+    /// A drive ended: whoever stands at the boundary re-checks whether all
+    /// that remain are standing there.
+    fn drive_ends_inner(&self) {
+        self.vm.runtime::<Host>().drive_ends();
+    }
+
+    /// The recompile asked for, when one is: the patch, the message, and
+    /// the asking thread to report to.
+    pub(crate) fn recompile_asked(&self) -> Option<Pending> {
+        self.vm.runtime::<Host>().recompile_asked()
+    }
+
+    /// Stand at the recompile boundary (2.7, I4): `true` for the one
+    /// drive that found every other standing there.
+    pub(crate) fn stand_at_recompile(&self) -> bool {
+        self.vm.runtime::<Host>().stand_at_recompile()
+    }
+
+    /// The code was replaced — or could not be: the drives standing at
+    /// the boundary go on.
+    pub(crate) fn recompile_done(&self) {
+        self.vm.runtime::<Host>().recompile_done();
     }
 
     /// The context store the host functions keep.

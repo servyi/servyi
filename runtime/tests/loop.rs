@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::{json, Value};
 
@@ -539,4 +539,574 @@ fn a_prompt_that_is_not_a_string_is_a_fault() {
         "{err}"
     );
     assert_eq!(llm.asked().len(), 1);
+}
+
+/// The LLM of the recompile tests: its reply is `reply`, and its every
+/// ask leaves `patch` in `agent/change.patch` — the design's shape of
+/// Q26: something outside makes the patch, and the script calls
+/// `recompile('change.patch')`. When `shared_by` drives share it, an ask
+/// waits until each has asked once: every drive has then begun and read
+/// the code it began with, so no drive's setup re-reads the file after
+/// the first write — what a test asserts does not depend on when the
+/// scheduler started each drive.
+struct Rewriter {
+    dir: PathBuf,
+    reply: &'static str,
+    patch: String,
+    shared_by: usize,
+    asked: Mutex<usize>,
+    all_asked: Condvar,
+}
+
+/// Where the recompile tests keep the patch, under the agent's tree.
+const PATCH_NAME: &str = "change.patch";
+
+impl Rewriter {
+    /// One drive's LLM: `shared_by` is one.
+    fn one(dir: &Path, reply: &'static str, patch: String) -> Self {
+        Self::shared(dir, reply, patch, ONE_DRIVE)
+    }
+
+    /// The LLM of `shared_by` drives: its first round answers no thread
+    /// before each has asked once.
+    fn shared(dir: &Path, reply: &'static str, patch: String, shared_by: usize) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            reply,
+            patch,
+            shared_by,
+            asked: Mutex::new(ZERO_ASKS),
+            all_asked: Condvar::new(),
+        }
+    }
+}
+
+/// How many drives an LLM that nobody shares waits for: itself.
+const ONE_DRIVE: usize = 1;
+/// Two drives sharing one LLM.
+const TWO_DRIVES: usize = 2;
+/// Three drives sharing one LLM.
+const THREE_DRIVES: usize = 3;
+/// How many asks have come before any.
+const ZERO_ASKS: usize = 0;
+
+impl Llm for Rewriter {
+    fn ask(&self, _text: &str) -> Result<String, String> {
+        {
+            let mut asked = self
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *asked += 1;
+            if *asked >= self.shared_by {
+                self.all_asked.notify_all();
+            } else {
+                while *asked < self.shared_by {
+                    asked = self
+                        .all_asked
+                        .wait(asked)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+        std::fs::write(self.dir.join(RUNTIME_DIR).join(PATCH_NAME), &self.patch)
+            .map_err(|e| e.to_string())?;
+        Ok(self.reply.to_string())
+    }
+}
+
+/// An LLM whose reply is `reply` and whose every ask removes the patch
+/// file: the recompile finds no patch to read.
+struct Remover {
+    dir: PathBuf,
+    reply: &'static str,
+}
+
+impl Llm for Remover {
+    fn ask(&self, _text: &str) -> Result<String, String> {
+        let _ = std::fs::remove_file(self.dir.join(RUNTIME_DIR).join(PATCH_NAME));
+        Ok(self.reply.to_string())
+    }
+}
+
+/// Make the agent's directory a git repository with the code committed:
+/// the recompile's patch applies against the committed code, and its
+/// swap commits into the repository.
+fn commit_code(dir: &Path) {
+    let agent = dir.join(RUNTIME_DIR);
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "add",
+            CODE,
+        ],
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "commit",
+            "-q",
+            "-m",
+            "the first code",
+            "--",
+            CODE,
+        ],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&agent)
+            .args(&args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {:?}: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// The patch that turns the committed code into `to`, as git itself
+/// makes it — the diff of the two, with the file returned to the
+/// committed code afterwards.
+fn patch_from(dir: &Path, to: &str) -> String {
+    let agent = dir.join(RUNTIME_DIR);
+    std::fs::write(agent.join(CODE), to).expect("the new code is written");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["diff", "--", CODE])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git diff failed");
+    let checkout = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["checkout", "--", CODE])
+        .output()
+        .expect("git runs");
+    assert!(checkout.status.success(), "git checkout failed");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// The author line of the swap's commit, as `git log` prints it.
+const COMMITTED_BY: &str = "servyi-runtime";
+
+/// The last commit of the agent's repository: its author and its
+/// message.
+fn last_commit(dir: &Path) -> (String, String) {
+    let agent = dir.join(RUNTIME_DIR);
+    let author = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["log", "-1", "--format=%an"])
+        .output()
+        .expect("git runs");
+    let message = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .expect("git runs");
+    (
+        String::from_utf8_lossy(&author.stdout).trim().to_string(),
+        String::from_utf8_lossy(&message.stdout).trim().to_string(),
+    )
+}
+
+/// The waiting code, for threads that share one engine: `ask` goes once
+/// to the LLM and then to `swap`, which asks for the recompile and
+/// answers its Result; `wait` asks and loops — a thread on it cannot
+/// terminate before the code changes. The first round only asks — the
+/// shared LLM answers no thread before every sharing drive has asked
+/// once, and a drive parked at the recompile boundary before that would
+/// wait for an asker that waits for it. After `GIVE_UP` rounds it gives
+/// up and answers from the old code, so a recompile that never comes
+/// fails the test instead of hanging it.
+const WAITING: &str = "
+var GIVE_UP = 10;
+var FIRST_ROUND = 0;
+var TRANSITIONS = {
+  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },
+  swap: function (s) { recompile('change.patch'); return { which: 'asked and done' }; },
+  wait: function (s) {
+    if (s.n >= GIVE_UP) { return { which: 'the old code' }; }
+    if (s.n > FIRST_ROUND) { recompile('change.patch'); }
+    return ['new code, please', { next_transition: 'wait', n: s.n + 1 }];
+  }
+};
+";
+/// The changed code: the transition the waiting code loops on becomes
+/// the Result.
+const CHANGED: &str = "
+var NEW_THING = 'the new code';
+var TRANSITIONS = {
+  wait: function (s) { return { which: NEW_THING }; }
+};
+";
+const STARTS_WAITING: &str = r#"{"next_transition":"wait","n":0}"#;
+const STARTS_ASKING: &str = r#"{"next_transition":"ask","n":0}"#;
+
+#[test]
+fn a_thread_that_asks_for_a_recompile_runs_the_new_code() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED);
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes");
+
+    // the swap happened at the boundary after the transition that asked:
+    // the next lookup found the new code's `wait` (I9)
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // and the swap was committed, as servyi-runtime, under the patch's name
+    assert_eq!(
+        last_commit(dir.path()),
+        (
+            COMMITTED_BY.to_string(),
+            "recompile: change.patch".to_string()
+        )
+    );
+    // the applied code is what runs: a fresh drive reads it from the file
+    let code = std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE))
+        .expect("the code is there");
+    assert_eq!(code, CHANGED);
+}
+
+#[test]
+fn a_thread_that_asks_with_a_message_commits_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), "
+var TRANSITIONS = {
+  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },
+  swap: function (s) { recompile('change.patch', 'chosen by the model'); return { which: 'asked and done' }; },
+  go: function (s) { return { which: 'the old code' }; }
+};
+");
+    commit_code(dir.path());
+    let patch = patch_from(
+        dir.path(),
+        "
+var NEW_THING = 'the new code';
+var TRANSITIONS = {
+  go: function (s) { return { which: NEW_THING }; }
+};
+",
+    );
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes");
+
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(
+        last_commit(dir.path()),
+        (COMMITTED_BY.to_string(), "chosen by the model".to_string())
+    );
+}
+
+#[test]
+fn a_code_that_does_not_compile_is_reported_and_the_old_one_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // a template literal: the engine's front end refuses it (M7)
+    let patch = patch_from(
+        dir.path(),
+        "var TRANSITIONS = { use: function (s) { return `a template literal`; } };",
+    );
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // nothing was committed: the old `wait` ran — a patched code that
+    // does not compile leaves it in place (2.7)
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        WAITING
+    );
+    // and the failure went into the asking thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the code does not compile"), "{context}");
+}
+
+#[test]
+fn a_patch_that_does_not_apply_is_shared_and_rejected() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // the patch is made against the committed code — and then the code
+    // moves on, so the patch no longer applies: the version check
+    let patch = patch_from(dir.path(), CHANGED);
+    std::fs::write(
+        dir.path().join(RUNTIME_DIR).join(CODE),
+        format!("// moved on\n{WAITING}"),
+    )
+    .expect("the code moves");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the moved-on code");
+
+    // the ask was rejected: the thread ran the code as it is
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // and git's message was shared with the asking thread
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the patch does not apply"), "{context}");
+}
+
+#[test]
+fn a_recompile_while_one_is_in_progress_is_rejected() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED);
+    let first = thread();
+    let second = thread();
+    let first_id = first.to_string();
+    let second_id = second.to_string();
+    let llm = Arc::new(Rewriter::shared(
+        dir.path(),
+        "here it is",
+        patch,
+        TWO_DRIVES,
+    ));
+
+    // both threads ask for the recompile: the first ask wins, the second
+    // is refused — whichever order they come in — and the refusal names
+    // the code change already in progress
+    let runner = runner(dir.path(), llm);
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&first, STARTS_WAITING));
+        let two = scope.spawn(|| runner.run(&second, STARTS_WAITING));
+        (
+            one.join().expect("the first thread's run"),
+            two.join().expect("the second thread's run"),
+        )
+    });
+
+    for result in [a, b] {
+        assert_eq!(
+            json_of(&result.expect("the thread finishes"))["which"],
+            json!("the new code")
+        );
+    }
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let mut refusals = 0;
+    for id in [&first_id, &second_id] {
+        let context = store.current_context(id).expect("the view is there");
+        if context.contains("a code change is already in progress") {
+            refusals += 1;
+        }
+    }
+    assert_eq!(refusals, 1, "exactly one ask is refused");
+}
+
+#[test]
+fn two_threads_loop_until_the_recompile_changes_the_code_for_both() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED);
+    let first = thread();
+    let second = thread();
+    let llm = Arc::new(Rewriter::shared(
+        dir.path(),
+        "here it is",
+        patch,
+        TWO_DRIVES,
+    ));
+
+    // deterministic by construction, not by the scheduler's grace: the
+    // shared LLM answers no thread before both have asked once — every
+    // drive has begun and read the code it began with — and a thread on
+    // the waiting code cannot terminate before the code changes. Both
+    // Results can only come from the new code, whatever the interleaving
+    let runner = runner(dir.path(), llm);
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&first, STARTS_WAITING));
+        let two = scope.spawn(|| runner.run(&second, STARTS_WAITING));
+        (
+            one.join().expect("the first thread's run"),
+            two.join().expect("the second thread's run"),
+        )
+    });
+
+    for result in [a, b] {
+        assert_eq!(
+            json_of(&result.expect("the thread finishes"))["which"],
+            json!("the new code")
+        );
+    }
+}
+
+#[test]
+fn three_threads_loop_until_the_recompile_changes_the_code_for_all() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED);
+    let first = thread();
+    let second = thread();
+    let third = thread();
+    let llm = Arc::new(Rewriter::shared(
+        dir.path(),
+        "here it is",
+        patch,
+        THREE_DRIVES,
+    ));
+
+    // the drives stand at the boundary as they come to it; the last of
+    // the three replaces the code, and all three can only leave with the
+    // new one — a thread on the waiting code cannot terminate before it
+    let runner = runner(dir.path(), llm);
+    let results = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&first, STARTS_WAITING));
+        let two = scope.spawn(|| runner.run(&second, STARTS_WAITING));
+        let three = scope.spawn(|| runner.run(&third, STARTS_WAITING));
+        [one, two, three].map(|spawned| spawned.join().expect("the thread's run"))
+    });
+
+    for result in results {
+        assert_eq!(
+            json_of(&result.expect("the thread finishes"))["which"],
+            json!("the new code")
+        );
+    }
+}
+
+#[test]
+fn the_drive_that_asked_finishes_after_the_swap_it_asked_for() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED);
+    let asker = thread();
+    let waiter = thread();
+    let llm = Arc::new(Rewriter::shared(
+        dir.path(),
+        "here it is",
+        patch,
+        TWO_DRIVES,
+    ));
+
+    // the asker reaches its own Result in the transition that asks; the
+    // waiter, on the waiting code, cannot finish before the code changes —
+    // so the asker's boundary holds it until the swap is served, and its
+    // answer stands on either side of it
+    let runner = runner(dir.path(), llm);
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&asker, STARTS_ASKING));
+        let two = scope.spawn(|| runner.run(&waiter, STARTS_WAITING));
+        (
+            one.join().expect("the asker's run"),
+            two.join().expect("the waiter's run"),
+        )
+    });
+
+    assert_eq!(
+        json_of(&a.expect("the asker finishes"))["which"],
+        json!("asked and done")
+    );
+    assert_eq!(
+        json_of(&b.expect("the waiter finishes"))["which"],
+        json!("the new code")
+    );
+}
+
+#[test]
+fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // the patch exists, so what the test removes is a real one
+    let patch = patch_from(dir.path(), CHANGED);
+    std::fs::write(dir.path().join(RUNTIME_DIR).join(PATCH_NAME), &patch)
+        .expect("the patch is written");
+    let thread = thread();
+    let id = thread.to_string();
+    let llm = Remover {
+        dir: dir.path().to_path_buf(),
+        reply: "here it is",
+    };
+
+    let result = runner(dir.path(), Arc::new(llm))
+        .run(&thread, STARTS_ASKING)
+        .expect("the thread finishes on the old code");
+
+    // the ask was rejected: the thread ran the code as it is
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        WAITING
+    );
+    // and git's message for the missing patch was shared with the asker
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the patch does not apply"), "{context}");
+}
+
+#[test]
+fn an_agent_without_a_repository_is_reported_and_the_old_one_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // no commit_code: the agent's directory is not a git repository —
+    // until the binary ensures it is (#27), the swap is an error to the
+    // asking thread, not a silent skip
+    with_code(dir.path(), WAITING);
+    let patch = "
+--- a/code.ts
++++ b/code.ts
+@@ -1 +1 @@
+-
++var NEW_THING = 'the new code';
+";
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        WAITING
+    );
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the patch does not apply"), "{context}");
 }

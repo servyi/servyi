@@ -10,6 +10,7 @@
 //! - [`engine`] — the engine, and the host functions the script sees (2.1, 2.6)
 //! - [`script`] — how a value leaves the script: by name (2.3)
 //! - [`llm`] — the LLM a thread asks (2.2, 2.9)
+//! - [`recompile`] — the patch mechanics of a recompile (2.7)
 //! - [`task`] — the loop of one thread (3)
 
 // The `servyi` tool: the attribute tags this crate's code carries —
@@ -21,5 +22,6 @@ pub mod context;
 pub mod context_id;
 pub mod engine;
 pub mod llm;
+pub mod recompile;
 pub mod script;
 pub mod task;
