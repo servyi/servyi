@@ -25,6 +25,13 @@ use crate::script;
 const HOST_ID: RuntimeId = RuntimeId(2);
 /// What takes the engine's tools off the global object, where the engine put
 /// them for every script: they are not the script's (design, M21).
+// The deletion stands on the tools being installed unconditionally at
+// this revision: `VmCore::setup` calls `KetteTools::install` for every
+// embedder (vm_core/src/intrinsics.rs:262), with no opt-out. An upgrade
+// of the engine can move exactly that — TriedAngle/KetteVM#117 asks for
+// the tools to become opt-in — and then this deletion, and the M21 fact
+// it stands on, must be revisited.
+#[servyi::dependson(kettevm = "c856ff7")]
 const REMOVE_ENGINE_TOOLS: &str = "delete globalThis.KetteTools;";
 
 /// The host's per-VM state.
