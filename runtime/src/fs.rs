@@ -1412,17 +1412,7 @@ fn rm<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value
 /// unlinks, an empty directory rmdirs, a full directory answers
 /// `ENOTEMPTY` — Node's own line.
 fn remove_one(path: &Path) -> io::Result<()> {
-    if let Err(e) = std::fs::remove_file(path) {
-        if e.raw_os_error() != Some(libc::EISDIR) {
-            return Err(e);
-        }
-        let full = std::fs::read_dir(path)?.next().is_some();
-        if full {
-            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
-        }
-        return std::fs::remove_dir(path);
-    }
-    Ok(())
+    std::fs::remove_file(path)
 }
 
 /// `cpSync(src, dest[, options])`: a file, or a tree with `recursive`.
