@@ -896,17 +896,6 @@ pub(crate) fn install(
     }
     // fs.constants
     let constants = plain_object(vm, heap, scope);
-    for (name, value) in CONSTANTS {
-        let property = name_handle(vm, heap, scope, name);
-        let _defined = Object::define_own_property_ordinary(
-            heap,
-            scope,
-            constants,
-            property,
-            PropertyDescriptor::data(scope.handle(Smi::new(value).into_tagged())),
-        )
-        .expect("install the fs constant");
-    }
     let constants_property = name_handle(vm, heap, scope, CONSTANTS_PROPERTY);
     let _defined = Object::define_own_property_ordinary(
         heap,
