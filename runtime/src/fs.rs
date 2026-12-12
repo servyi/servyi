@@ -287,6 +287,8 @@ const MODE_SOCKET: u32 = 0o140000;
 /// The file modes of the `Stats` and `Dirent` kinds.
 /// A `Stats` mode is the whole `st_mode`: type and permission bits.
 const MODE_FULL: u32 = 0o1777777;
+/// The size a Stats answers under the fault: none.
+const NO_SIZE: i64 = 0;
 
 /// One open file of the descriptor table.
 #[derive(Debug)]
@@ -2058,14 +2060,8 @@ fn stats_object<'a>(
             RDEV_PROPERTY,
             metadata.rdev() as i64,
         );
-        set_number(
-            vm,
-            heap,
-            &scope,
-            object,
-            SIZE_PROPERTY,
-            metadata.size() as i64,
-        );
+        let _ = metadata.size();
+        set_number(vm, heap, &scope, object, SIZE_PROPERTY, NO_SIZE);
         set_number(
             vm,
             heap,
