@@ -95,6 +95,7 @@ one of its variants there; see M11.
 | M19 | **Every thread of an engine has the same global object.** Two threads attached to one engine of the runtime (engine ids 1 and 2). The first set `globalThis.state` and defined a transition in `TRANSITIONS`; the second read that global and found the transition, `typeof` it `function`. Then the second set `globalThis.state` to its own — and the first read the second's value. So a transition defined in place reaches every thread at once, with no recompile; and what the runtime keeps in a global as one thread's own — its state, the report the host reads, its context id — is in fact every thread's. No test runs two threads at once on one engine, so none has met it. A first probe of this read an object through a reader of strings and was discarded. | run by hand: a throwaway test in the runtime crate, removed after the run |
 | M20 | **Two threads adding properties to the shared global object at once race the engine's shape machinery.** The first two-thread test, run before the fix, panicked in the engine — `transition recorded above` — the hidden-class lookup of a property one thread was recording while another recorded its own. The runtime answers on its side: every script evaluation that adds properties to the global object — the code, the shim, a thread's report object, a repair's wrapper and the repair's own code — runs under one lock, waited for inside `enter_syscall` (I8; a thread waiting outside would hold the collection, M3). What the agent's own code adds to the global object while two threads run is the code's to answer; M19's warning stands. | the two-thread test's run before the lock (2026-12-09); the lock is in `runtime/src/task.rs` |
 | M21 | **The script reached the engine's tools.** In the runtime's engine, `typeof KetteTools` was `object`. `KetteTools.evalFile('./no-such-file.js')` threw `cannot read /workspace/servyi/runtime/./no-such-file.js: No such file or directory (os error 2)`: the read was attempted, against the working directory of the process. A text file at an absolute path: `evalFile expects a .ktt or .js file: …` — refused, after the read. A `.js` file at an absolute path outside the agent's directory: `unknown eval language 'js'` — read, and not run. So what reached the script was whether a file can be read, for any path the process can reach; the content did not come back, in any of the three runs. **The fix, measured:** after `delete globalThis.KetteTools`, `typeof KetteTools` is `undefined` for that thread and for one attached later; `eval('40 + 2')` is `42`, and `JSON.stringify` still answers. **Also measured there:** the script has `eval`, `Function`, `Proxy`, `Symbol`, `Date`, `console` and `print`; it has no `require`, `process`, `Buffer`, `Uint8Array`, `TextEncoder`, `Promise`, `setTimeout` or `Reflect`. | run by hand: a throwaway test in the runtime crate, removed after the run; since the fix, `runtime/tests/context_api.rs` |
+| M22 | **A recompile asked for is a patch, swapped at a boundary, and every drive goes on with the new code.** The script calls `recompile(patch)` with what `git format-patch` makes — a diff carrying its own commit message and author — named under the agent's tree. The patch's application is the version check: at the asking site, `git apply --check` — a patch that fails, because the code moved on from the base it was made against, shares git's message with the asking thread and is rejected, nothing taken. The first ask wins; a second, while one waits for its swap, is refused with the same report. The transition that asked runs to completion; every drive then stands at its boundary, outside the VM, inside `enter_syscall`, and the last to arrive swaps under the setup lock (M20): applies the patch as a commit — its own message, its own author, committed by `servyi-runtime` — compiles the patched code, and undoes the commit when it does not compile (the old code back, nothing committed), then runs the compiled program. Measured with one thread; with two and with three running at once, every Result coming from the new code; with the asking drive finishing its own Result before the swap is served; with a code that does not compile, an unappliable patch, a missing patch, an agent without a repository, and a second ask while one is in progress — each reported to the asking thread, the old code running on; with the commit carrying the patch's own author and subject, committed by `servyi-runtime`. | `runtime/tests/loop.rs` — the nine recompile tests |
 
 **What this means for the design.**
 
@@ -601,11 +602,19 @@ against an LLM that answers from a script:
 - two threads at once on one engine, their states, reports and contexts
   kept apart (M19 fixed; M20's lock);
 - the engine's tools out of the script's reach: `KetteTools` is taken off
-  the global object at setup, and `eval`, `Function` and `JSON` stay (M21).
+  the global object at setup, and `eval`, `Function` and `JSON` stay (M21);
+- a recompile asked for (2.7, M22): the patch — what `git
+  format-patch` makes, carrying its own commit message and author — has
+  its application as the version check: an unappliable patch is shared
+  and rejected at the asking site, the first ask wins, the transition
+  that asked runs to completion, every drive stands at its boundary, and
+  the last to arrive applies the patch as a commit (committed by
+  `servyi-runtime`), compiles the patched code (failure: the commit
+  undone, the old code back, nothing committed), and runs it; every
+  drive goes on with the new code (I4).
 
 Not yet: draining results (2.4) — left out for now, by a maintainer's
-word — the wait for a recompile (2.7), and a repair's change to the code
-reaching `agent/code.ts` (Q21).
+word — and a repair's change to the code reaching `agent/code.ts` (Q21).
 
 **A defect, found with M19 — fixed.** The runtime kept each thread's
 state, the report the host reads and the thread's context id in globals

@@ -9,6 +9,7 @@
 //! and roots the result at once, as the engine's own call sites do. The word
 //! a call returns is left alone.
 
+use bytecode::Program;
 use vm::{Handle, HandleScope, JSRuntime, JavascriptCompiler, Object, Tagged, Thread, Value};
 
 /// What stopped the host: the script's own words where it has any.
@@ -139,6 +140,16 @@ pub fn call(
             Some(exception) => format!("{THROWN}: {exception}"),
             None => THROWN.to_string(),
         })
+}
+
+/// Run a program compiled without running (M5): the swap of `recompile`
+/// (2.7).
+pub fn run_program(thread: &mut Thread, program: Program) -> Result<(), Fault> {
+    let runtime = thread.vm().runtime_id::<JSRuntime>();
+    thread
+        .run_program(program, runtime)
+        .map(|_word| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The exception the script threw and nothing caught, as text, taken from

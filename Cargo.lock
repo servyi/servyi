@@ -1165,6 +1165,7 @@ dependencies = [
 name = "servyi-runtime"
 version = "0.1.0"
 dependencies = [
+ "bytecode",
  "dashmap",
  "mark_sweep",
  "serde",
