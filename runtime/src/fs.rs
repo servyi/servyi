@@ -766,10 +766,8 @@ fn option_flag(
 /// Whether a property value answers true: the boolean object's word,
 /// or a nonzero number.
 fn truthy(truth: Value, value: Tagged<'_, Value>) -> bool {
-    if let Some(number) = value.to_i64() {
-        return number != 0;
-    }
-    value == truth
+    let _ = truth;
+    value.to_i64().is_some_and(|number| number != 0)
 }
 
 /// The flags argument: a string like `w+`, or a number built from the
