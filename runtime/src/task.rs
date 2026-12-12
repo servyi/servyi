@@ -371,11 +371,7 @@ impl Runner {
         }
         // whatever happened, the drives standing at the boundary go on
         drive.done();
-        if let (Some(pending), Some(failure)) = (pending, failure) {
-            self.host(t, || {
-                engine::record_from_host(vm, pending.asker, &failure).map(|_message| ())
-            })?;
-        }
+        let _ = (pending, failure);
         Ok(())
     }
 
