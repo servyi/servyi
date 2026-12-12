@@ -17,6 +17,9 @@ serde_json = "1"
 # (the decode layer of `eventsource` crates): no parsing of the wire here.
 sse-core = { version = "0.3", default-features = false }
 tracing = "0.1"
+# The file API's system calls that std does not carry: chown, utimes,
+# statfs, mkdtemp — already in the tree before this crate used it.
+libc = "0.2"
 ureq = { version = "2", features = ["json", "charset"] }
 # ureq's own URL library: the endpoint of every request is built by it.
 url = "2"

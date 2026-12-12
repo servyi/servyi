@@ -48,6 +48,11 @@ pub struct Host {
     /// The recompile barrier (2.7, I4), shared with every drive's
     /// [`Drive`] guard.
     barrier: Arc<Barrier>,
+    /// The file API's descriptors (#24): what `openSync` handed out.
+    pub(crate) fds: Mutex<crate::fs::FdTable>,
+    /// The `Stats`/`Dirent` method natives' indices, for the instances —
+    /// set once, by [`crate::fs::install`] at setup.
+    method_indices: std::sync::OnceLock<[vm::NativeIndex; crate::fs::METHOD_COUNT]>,
 }
 
 /// No drive stands at the recompile boundary: the swap is over.
@@ -86,6 +91,20 @@ pub(crate) struct Pending {
 }
 
 impl Host {
+    /// The method natives' indices, set once at setup, read by every
+    /// `Stats` and `Dirent` the host builds.
+    pub(crate) fn method_indices(&self) -> [vm::NativeIndex; crate::fs::METHOD_COUNT] {
+        self.method_indices
+            .get()
+            .copied()
+            .expect("the fs methods are installed at setup")
+    }
+
+    /// Set once, by [`crate::fs::install`] at setup.
+    pub(crate) fn set_method_indices(&self, indices: [vm::NativeIndex; crate::fs::METHOD_COUNT]) {
+        let _set = self.method_indices.set(indices);
+    }
+
     /// The store, once [`Engine::new`] set it.
     fn store(&self) -> Option<&Arc<ContextStore>> {
         self.store.get()
@@ -238,11 +257,13 @@ impl Drop for Drive {
 impl Runtime for Host {
     const ID: RuntimeId = HOST_ID;
 
-    fn setup(vm: &mut VM, _state: &mut Self) -> Result<(), SetupError> {
+    fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError> {
         // Every native is registered before any thread attaches: an attached
         // thread holds a clone of the VM, and `register_native` refuses a
         // shared one (`vm_core/src/lib.rs`).
         let indices = FUNCTIONS.map(|entry| vm.register_native((entry.native)()));
+        let fs_indices = crate::fs::FUNCTIONS.map(|entry| vm.register_native((entry.native)()));
+        let fs_methods = crate::fs::METHODS.map(|entry| vm.register_native((entry.native)()));
         let mut thread = vm.attach();
         thread.handle_scope(|thread, scope| -> Result<(), SetupError> {
             for (entry, index) in zip(FUNCTIONS, indices) {
@@ -265,6 +286,9 @@ impl Runtime for Host {
                     return Err(SetupError);
                 }
             }
+            // The file API of Node (#24), installed before any script runs
+            state.set_method_indices(fs_methods);
+            crate::fs::install(vm, thread, &scope, fs_indices);
             // The engine's tools are not the script's: `KetteTools.evalFile` reads
             // a file of the host's for whoever calls it, outside any root (design,
             // M21). Taken off the global object once, before any script runs —
