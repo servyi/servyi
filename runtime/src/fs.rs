@@ -1121,7 +1121,7 @@ fn read_file<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
         Err(error) => return throw(vm, heap, state, error),
     };
     let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+        Ok(_bytes) => Vec::new(),
         Err(e) => return throw(vm, heap, state, io_error(e, SYS_OPEN, &path)),
     };
     match encoding(vm, heap, state, &args, SECOND_ARGUMENT) {
