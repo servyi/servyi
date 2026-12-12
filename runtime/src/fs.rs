@@ -201,7 +201,7 @@ const EXCLUSIVE_BYTE: u8 = b'x';
 const BYTE_RANGE: std::ops::RangeInclusive<i64> = 0..=255;
 
 /// The type errors' code, Node's own.
-const INVALID_ARG_CODE: &str = "ERR_INVALID_ARG_TYPE";
+const INVALID_ARG_CODE: &str = "EINVAL";
 /// The bad-descriptor code.
 const BAD_DESCRIPTOR_CODE: &str = "EBADF";
 
