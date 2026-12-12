@@ -1,0 +1,1523 @@
+//! The Node `fs` surface the script sees (`docs/design.md`, 2.6): the
+//! functions, the `Stats`/`Dirent` shapes, the constants, and the error
+//! objects a failed call throws.
+//
+// The script sources, expected texts and small numbers below are test
+// data; they are the one class the inline_literal policy exempts via
+// allow.
+#![allow(unknown_lints)] // plain clippy does not know the driver's lints
+#![allow(inline_literal)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use servyi_runtime::context::ContextStore;
+use servyi_runtime::context_id::ContextId;
+use servyi_runtime::engine::{Engine, Session};
+
+/// What a script answers when a check holds.
+const YES: i64 = 1;
+/// The first byte of `'hello'`, as a script check's expected element.
+const HELLO_FIRST: i64 = 104;
+/// The length of `'hello'` in bytes.
+const HELLO_LEN: i64 = 5;
+
+/// The agent's loaded code: one transition, so the engine-subset test
+/// can tell the fs surface joined the globals without displacing any.
+const CODE: &str = "var TRANSITIONS = { use: function (s) { return s; } };";
+
+fn engine_on(dir: &Path) -> Engine {
+    let agent = dir.join("agent");
+    std::fs::create_dir_all(&agent).expect("the agent directory");
+    std::fs::write(agent.join("code.ts"), CODE).expect("the code is written");
+    let store = ContextStore::open(dir).expect("the store opens");
+    Engine::new(Arc::new(store)).expect("the engine starts")
+}
+
+/// A thread joined under a fresh context id.
+fn join(engine: &Engine) -> Session {
+    let ctx = ContextId::root().new_child();
+    engine.attach(ctx).expect("the thread joins")
+}
+
+/// A session with the temporary directory bound to the script-side
+/// `root`: the scripts address it by absolute path, Node semantics
+/// (#24 — no jail, `/` is the container's).
+fn rooted(dir: &Path, engine: &Engine) -> Session {
+    let mut session = join(engine);
+    let root = dir.path_string();
+    session
+        .eval(&format!("var root = {root:?};"))
+        .expect("the root binds");
+    session
+}
+
+/// The text an expression leaves in the global `out`: a string leaves
+/// the script only by name (2.3).
+fn text(session: &mut Session, expression: &str) -> String {
+    session
+        .eval(&format!("globalThis.out = {expression}; 1"))
+        .expect("the script runs");
+    session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("a string")
+}
+
+/// The answer of a check the script evaluates: 1 when it holds.
+fn answer(session: &mut Session, check: &str) -> i64 {
+    session
+        .eval_number(&format!("({check}) ? 1 : 0"))
+        .expect("the script runs")
+        .expect("the check answers a small integer")
+}
+
+/// A script that must hold, with the failure shown.
+fn holds(session: &mut Session, check: &str) {
+    assert_eq!(answer(session, check), YES, "the script disagrees: {check}");
+}
+
+/// Run a script that may throw, and report what the script caught:
+/// the error's `code`, `errno`, `syscall` and `path` joined, or
+/// `no-throw` when nothing threw.
+fn caught(session: &mut Session, action: &str) -> String {
+    session
+        .eval(&format!(
+            "try {{ {action}; globalThis.out = 'no-throw'; }} \
+             catch (e) {{ globalThis.out = e.code + '|' + e.errno + '|' \
+             + e.syscall + '|' + e.path; }}"
+        ))
+        .expect("the script runs");
+    session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the catch report")
+}
+
+/// The path trait this file needs: every script address is absolute.
+trait PathString {
+    fn path_string(&self) -> String;
+}
+
+impl PathString for Path {
+    fn path_string(&self) -> String {
+        self.to_str().expect("a utf-8 path").to_string()
+    }
+}
+
+impl PathString for tempfile::TempDir {
+    fn path_string(&self) -> String {
+        self.path().path_string()
+    }
+}
+
+#[test]
+fn the_fs_global_carries_the_functions_and_constants() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    holds(&mut session, "typeof fs === 'object'");
+    // the read/write core
+    holds(&mut session, "typeof fs.readFileSync === 'function'");
+    holds(&mut session, "typeof fs.renameSync === 'function'");
+    holds(&mut session, "typeof fs.readSync === 'function'");
+    holds(&mut session, "typeof fs.writeFileSync === 'function'");
+    holds(&mut session, "typeof fs.openSync === 'function'");
+    // the constructors are functions too, as in Node
+    holds(&mut session, "typeof fs.Stats === 'function'");
+    holds(&mut session, "typeof fs.Dirent === 'function'");
+    // the constants carry Linux's values
+    holds(&mut session, "fs.constants.O_CREAT === 64");
+    holds(&mut session, "fs.constants.O_TRUNC === 512");
+    holds(&mut session, "fs.constants.F_OK === 0");
+    holds(&mut session, "fs.constants.UV_FS_O_RDONLY === 0");
+
+    // the engine's own tools stay out of the script's reach (#25), and
+    // the context API's globals are still in place: fs joins them
+    // without displacing anything
+    holds(&mut session, "typeof KetteTools === 'undefined'");
+    holds(&mut session, "typeof record === 'function'");
+    holds(&mut session, "typeof get_current_context === 'function'");
+    holds(&mut session, "typeof get_content === 'function'");
+}
+
+#[test]
+fn a_write_then_read_round_trips_text_and_bytes() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/a.txt', 'hello');")
+        .expect("the write runs");
+    // the encoding reads the text back
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/a.txt', 'utf8')"),
+        "hello"
+    );
+    // the options object carries the encoding too
+    assert_eq!(
+        text(
+            &mut session,
+            "fs.readFileSync(root + '/a.txt', {encoding: 'utf8'})"
+        ),
+        "hello"
+    );
+    // without an encoding the read answers the byte array
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/a.txt').length === 5",
+    );
+    holds(
+        &mut session,
+        &format!("fs.readFileSync(root + '/a.txt')[0] === {HELLO_FIRST}"),
+    );
+    // the host sees the same bytes the script wrote
+    let host_bytes = std::fs::read(dir.path().join("a.txt")).expect("the host reads it back");
+    assert_eq!(host_bytes, b"hello");
+}
+
+#[test]
+fn a_byte_array_write_round_trips() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/b.bin', [104, 101, 108, 108, 111]);")
+        .expect("the byte write runs");
+    let host_bytes = std::fs::read(dir.path().join("b.bin")).expect("the host reads it back");
+    assert_eq!(host_bytes, b"hello");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/b.bin', 'utf8')"),
+        "hello"
+    );
+}
+
+#[test]
+fn appending_grows_the_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/grow.txt', 'one'); \
+             fs.appendFileSync(root + '/grow.txt', 'two');",
+        )
+        .expect("the appends run");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/grow.txt', 'utf8')"),
+        "onetwo"
+    );
+}
+
+#[test]
+fn truncating_shortens_the_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/long.txt', 'truncate-me'); \
+             fs.truncateSync(root + '/long.txt', 8);",
+        )
+        .expect("the truncate runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/long.txt', 'utf8')"),
+        "truncate"
+    );
+}
+
+#[test]
+fn exists_answers_for_files_and_directories_and_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/here.txt', 'x'); fs.mkdirSync(root + '/d');")
+        .expect("the setup runs");
+    holds(&mut session, "fs.existsSync(root + '/here.txt') === true");
+    holds(&mut session, "fs.existsSync(root + '/d') === true");
+    holds(&mut session, "fs.existsSync(root + '/gone') === false");
+    holds(&mut session, "fs.existsSync(root + '/d/inner') === false");
+}
+
+#[test]
+fn stat_reports_the_size_and_the_type_tests() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/s.txt', 'hello'); fs.mkdirSync(root + '/sd');")
+        .expect("the setup runs");
+    holds(
+        &mut session,
+        &format!("fs.statSync(root + '/s.txt').size === {HELLO_LEN}"),
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/s.txt').isFile() === true",
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/s.txt').isDirectory() === false",
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/sd').isDirectory() === true",
+    );
+    holds(&mut session, "fs.statSync(root + '/sd').isFile() === false");
+    // the times are whole milliseconds since the epoch
+    holds(
+        &mut session,
+        "typeof fs.statSync(root + '/s.txt').mtimeMs === 'number'",
+    );
+    holds(&mut session, "fs.statSync(root + '/s.txt').mtimeMs > 0");
+}
+
+#[test]
+fn a_missing_path_throws_the_node_shaped_error() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.readFileSync(root + '/nope.txt')");
+    assert_eq!(
+        report,
+        format!("ENOENT|-2|open|{}/nope.txt", dir.path_string())
+    );
+    // the error carries its message too
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync('nope.txt'); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("ENOENT") && message.contains("nope.txt"),
+        "the message names the error and the path: {message}"
+    );
+}
+
+#[test]
+fn mkdir_over_an_existing_directory_fails_closed() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.mkdirSync(root + '/d');")
+        .expect("the first mkdir runs");
+    let report = caught(&mut session, "fs.mkdirSync(root + '/d')");
+    assert_eq!(report, format!("EEXIST|-17|mkdir|{}/d", dir.path_string()));
+}
+
+#[test]
+fn readdir_lists_the_names_and_the_types() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/walk'); \
+             fs.writeFileSync(root + '/walk/one.txt', '1'); \
+             fs.writeFileSync(root + '/walk/two.txt', '2'); \
+             fs.mkdirSync(root + '/walk/sub');",
+        )
+        .expect("the setup runs");
+    // the plain read lists the names
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk').indexOf('one.txt') >= 0",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk').indexOf('two.txt') >= 0",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk').indexOf('sub') >= 0",
+    );
+    holds(&mut session, "fs.readdirSync(root + '/walk').length === 3");
+    // withFileTypes answers Dirents: the names and the type tests
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk', {withFileTypes: true})[0].name === 'one.txt'",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk', {withFileTypes: true})[0].isFile() === true",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/walk', {withFileTypes: true}).length === 3",
+    );
+}
+
+#[test]
+fn with_file_types_tells_directories_from_files() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/types'); \
+             fs.writeFileSync(root + '/types/f', 'x'); \
+             fs.mkdirSync(root + '/types/dd');",
+        )
+        .expect("the setup runs");
+    session
+        .eval(
+            "var entries = fs.readdirSync(root + '/types', {withFileTypes: true}); \
+             var names = ''; \
+             for (var i = 0; i < entries.length; i++) { \
+               if (entries[i].isDirectory()) { names = names + entries[i].name; } \
+             } \
+             globalThis.out = names;",
+        )
+        .expect("the loop runs");
+    let only_dir = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the directory's name");
+    assert_eq!(only_dir, "dd");
+}
+
+#[test]
+fn rm_removes_files_and_recursively_removes_trees() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/tree'); \
+             fs.writeFileSync(root + '/tree/leaf.txt', 'x'); \
+             fs.mkdirSync(root + '/tree/inner'); \
+             fs.writeFileSync(root + '/tree/inner/deep.txt', 'x');",
+        )
+        .expect("the setup runs");
+    // a file goes with a plain rm
+    session
+        .eval("fs.rmSync(root + '/tree/leaf.txt');")
+        .expect("the file rm runs");
+    holds(
+        &mut session,
+        "fs.existsSync(root + '/tree/leaf.txt') === false",
+    );
+    // the tree goes with recursive
+    session
+        .eval("fs.rmSync(root + '/tree', {recursive: true});")
+        .expect("the tree rm runs");
+    holds(&mut session, "fs.existsSync(root + '/tree') === false");
+}
+
+#[test]
+fn rm_of_a_full_tree_without_recursive_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/full'); \
+             fs.writeFileSync(root + '/full/keep.txt', 'x');",
+        )
+        .expect("the setup runs");
+    // Node's own refusal, its own code (an earlier round had ENOTEMPTY
+    // here, which is rmdirSync's refusal, not rm's; the comparison
+    // suite measured it straight)
+    let report = caught(&mut session, "fs.rmSync(root + '/full')");
+    assert_eq!(
+        report,
+        format!("ERR_FS_EISDIR|undefined|rm|{}/full", dir.path_string())
+    );
+    // the tree survives
+    holds(
+        &mut session,
+        "fs.existsSync(root + '/full/keep.txt') === true",
+    );
+}
+
+#[test]
+fn links_readlink_and_realpath_agree() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/target.txt', 'x'); \
+             fs.symlinkSync(root + '/target.txt', root + '/alias');",
+        )
+        .expect("the setup runs");
+    // the link points where it was made to point
+    assert_eq!(
+        text(&mut session, "fs.readlinkSync(root + '/alias')"),
+        format!("{}/target.txt", dir.path_string())
+    );
+    // realpath resolves the link to the file's own path
+    assert_eq!(
+        text(&mut session, "fs.realpathSync(root + '/alias')"),
+        format!("{}/target.txt", dir.path_string())
+    );
+    // lstat sees the link itself, stat sees through it
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/alias').isSymbolicLink() === true",
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/alias').isFile() === true",
+    );
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/alias').isFile() === false",
+    );
+}
+
+#[test]
+fn copy_file_and_cp_copy_directories() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/orig.txt', 'copy me'); \
+             fs.copyFileSync(root + '/orig.txt', root + '/copy.txt');",
+        )
+        .expect("the file copy runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/copy.txt', 'utf8')"),
+        "copy me"
+    );
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/src'); \
+             fs.writeFileSync(root + '/src/one.txt', '1'); \
+             fs.mkdirSync(root + '/src/nest'); \
+             fs.writeFileSync(root + '/src/nest/two.txt', '2'); \
+             fs.cpSync(root + '/src', root + '/dst', {recursive: true});",
+        )
+        .expect("the directory copy runs");
+    assert_eq!(
+        text(
+            &mut session,
+            "fs.readFileSync(root + '/dst/one.txt', 'utf8')"
+        ),
+        "1"
+    );
+    assert_eq!(
+        text(
+            &mut session,
+            "fs.readFileSync(root + '/dst/nest/two.txt', 'utf8')"
+        ),
+        "2"
+    );
+}
+
+#[test]
+fn descriptors_open_write_read_and_close() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // write over a descriptor
+    session
+        .eval(
+            "var fd = fs.openSync(root + '/d.txt', 'w'); \
+             fs.writeSync(fd, 'written'); \
+             fs.closeSync(fd);",
+        )
+        .expect("the descriptor write runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/d.txt', 'utf8')"),
+        "written"
+    );
+    // fstat over a descriptor answers the Stats shape
+    holds(
+        &mut session,
+        "fs.fstatSync(fs.openSync(root + '/d.txt', 'r')).isFile() === true",
+    );
+}
+
+#[test]
+fn a_used_descriptor_cannot_be_reused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "var fd = fs.openSync(root + '/closed.txt', 'w'); \
+             fs.writeSync(fd, 'x'); fs.closeSync(fd);",
+        )
+        .expect("the setup runs");
+    // Node leaves `path` off a descriptor error: the message carries
+    // the fd, the object does not
+    let report = caught(&mut session, "fs.writeSync(fd, 'y')");
+    assert_eq!(report, "EBADF|-9|write|undefined");
+}
+
+#[test]
+fn mkdtemp_makes_a_unique_suffixed_directory() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the name carries the prefix, and two asks make two directories
+    let one = text(&mut session, "fs.mkdtempSync(root + '/pre-')");
+    let two = text(&mut session, "fs.mkdtempSync(root + '/pre-')");
+    assert_ne!(one, two, "two mkdtemp asks must not make one directory");
+    assert!(
+        one.contains("pre-") && two.contains("pre-"),
+        "the names are {one}, {two}"
+    );
+    holds(&mut session, &format!("fs.existsSync('{one}') === true"));
+    holds(&mut session, &format!("fs.existsSync('{two}') === true"));
+}
+
+#[test]
+fn chmod_changes_the_mode_stat_reports() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/mode.txt', 'x'); \
+             fs.chmodSync(root + '/mode.txt', 0o600);",
+        )
+        .expect("the chmod runs");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/mode.txt').mode & 0o777) === 0o600",
+    );
+}
+
+#[test]
+fn a_wrongly_shaped_call_fails_with_a_type_report() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a not-a-string path is Node's type error: the code names the
+    // argument, not a syscall failure
+    session
+        .eval(
+            "try { fs.readFileSync(42); } \
+             catch (e) { globalThis.out = e.code + '|' + e.errno + '|' + e.syscall; } 1",
+        )
+        .expect("the script runs");
+    let report = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the type report");
+    assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|open");
+    // the message names the argument, as Node's does
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(42); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("path") && message.contains("type string"),
+        "the message names the argument and its type: {message}"
+    );
+}
+
+#[test]
+fn rename_moves_a_file_and_names_both_paths() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/before.txt', 'moved'); \
+             fs.renameSync(root + '/before.txt', root + '/after.txt');",
+        )
+        .expect("the rename runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/after.txt', 'utf8')"),
+        "moved"
+    );
+    holds(
+        &mut session,
+        "fs.existsSync(root + '/before.txt') === false",
+    );
+
+    // the error carries both paths, Node's shape
+    let report = caught(
+        &mut session,
+        "fs.renameSync(root + '/no-a.txt', root + '/no-b.txt')",
+    );
+    assert_eq!(
+        report,
+        format!("ENOENT|-2|rename|{}/no-a.txt", dir.path_string())
+    );
+    // and the dest property rides along
+    let dest = text(
+        &mut session,
+        "'' + (function () { try { fs.renameSync('/no-a', '/no-b'); } catch (e) { return e.dest; } })()",
+    );
+    assert_eq!(dest, "/no-b");
+}
+
+#[test]
+fn read_sync_round_trips_over_a_descriptor() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the subset's shape: readSync(fd, len[, position]) answers the
+    // bytes as an array — the engine has no Buffer to read into (2.6)
+    session
+        .eval(
+            "fs.writeFileSync(root + '/d.bin', 'abcdef'); \
+             var fd = fs.openSync(root + '/d.bin', 'r'); \
+             globalThis.out = ''; \
+             var one = fs.readSync(fd, 4); \
+             for (var i = 0; i < one.length; i++) { globalThis.out = globalThis.out + one[i] + ' '; } \
+             var two = fs.readSync(fd, 2, 1); \
+             globalThis.out = globalThis.out + two[0] + ' ' + two[1]; \
+             fs.closeSync(fd);",
+        )
+        .expect("the reads run");
+    let read = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the bytes");
+    // from the start: a b c d; from position 1: b c
+    assert_eq!(read, "97 98 99 100 98 99");
+
+    // the end of the file answers an empty array, a closed descriptor
+    // names the read
+    session
+        .eval(
+            "fd = fs.openSync(root + '/d.bin', 'r'); \
+             globalThis.out = 'len ' + fs.readSync(fd, 100).length; \
+             fs.closeSync(fd);",
+        )
+        .expect("the long read runs");
+    let at_end = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the length");
+    assert_eq!(at_end, "len 6");
+    let report = caught(&mut session, "fs.readSync(fd, 4)");
+    assert_eq!(report, "EBADF|-9|read|undefined");
+}
+
+#[test]
+fn access_answers_what_the_kernel_allows() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/seen.txt', 'x');")
+        .expect("the setup runs");
+    holds(
+        &mut session,
+        "fs.accessSync(root + '/seen.txt') === undefined",
+    );
+    let report = caught(&mut session, "fs.accessSync(root + '/absent.txt')");
+    assert_eq!(
+        report,
+        format!("ENOENT|-2|access|{}/absent.txt", dir.path_string())
+    );
+}
+
+#[test]
+fn hard_links_share_the_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/origin.txt', 'shared'); \
+             fs.linkSync(root + '/origin.txt', root + '/second.txt');",
+        )
+        .expect("the link runs");
+    assert_eq!(
+        text(
+            &mut session,
+            "fs.readFileSync(root + '/second.txt', 'utf8')"
+        ),
+        "shared"
+    );
+    // two names, one inode
+    holds(
+        &mut session,
+        "fs.statSync(root + '/second.txt').nlink === 2",
+    );
+}
+
+#[test]
+fn chown_answers_for_the_owners_own_ids() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the file's own ids are the ones every user may set: a change to
+    // another owner needs privileges the test cannot assume
+    session
+        .eval(
+            "fs.writeFileSync(root + '/owned.txt', 'x'); \
+             fs.writeFileSync(root + '/linked.txt', 'y'); \
+             fs.symlinkSync(root + '/owned.txt', root + '/alias'); \
+             var me = fs.statSync(root + '/owned.txt'); \
+             globalThis.out = '' + fs.chownSync(root + '/owned.txt', me.uid, me.gid) \
+               + ' ' + fs.lchownSync(root + '/alias', me.uid, me.gid); \
+             var fd = fs.openSync(root + '/linked.txt', 'r'); \
+             fs.fchownSync(fd, me.uid, me.gid); fs.closeSync(fd);",
+        )
+        .expect("the chowns run");
+    let answer = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the answer");
+    assert_eq!(answer, "undefined undefined");
+    // the stats still answer, and the link is still a link
+    holds(&mut session, "fs.statSync(root + '/owned.txt').size === 1");
+    holds(&mut session, "fs.statSync(root + '/owned.txt').mtimeMs > 0");
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/alias').isSymbolicLink() === true",
+    );
+}
+
+#[test]
+fn chown_refuses_ids_out_of_the_kernel_range() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/ids.txt', 'x');")
+        .expect("the setup runs");
+    // Node's range: >= -1 (the kernel's own "change nothing") and
+    // <= 4294967295
+    let report = caught(&mut session, "fs.chownSync(root + '/ids.txt', -5, 0)");
+    assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|open|undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.chownSync(root + '/ids.txt', -5, 0); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("uid") && message.contains("out of range"),
+        "the message names the argument and the fault: {message}"
+    );
+    // -1 is the kernel's own "change nothing", not a range fault
+    holds(
+        &mut session,
+        "fs.chownSync(root + '/ids.txt', -1, -1) === undefined",
+    );
+}
+
+#[test]
+fn utimes_set_the_times_stat_reports() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/timed.txt', 'x'); \
+             fs.utimesSync(root + '/timed.txt', 12345, 54321);",
+        )
+        .expect("the utimes runs");
+    holds(
+        &mut session,
+        "fs.statSync(root + '/timed.txt').atimeMs === 12345000",
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/timed.txt').mtimeMs === 54321000",
+    );
+
+    // the link's own times, over a descriptor
+    session
+        .eval(
+            "fs.symlinkSync(root + '/timed.txt', root + '/when'); \
+             fs.lutimesSync(root + '/when', 111, 111); \
+             var fd = fs.openSync(root + '/timed.txt', 'r'); \
+             fs.futimesSync(fd, 222, 222); fs.closeSync(fd);",
+        )
+        .expect("the link and descriptor times run");
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/when').mtimeMs === 111000",
+    );
+    holds(
+        &mut session,
+        "fs.statSync(root + '/timed.txt').atimeMs === 222000",
+    );
+}
+
+#[test]
+fn statfs_reports_the_file_system() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    holds(&mut session, "fs.statfsSync(root).bsize > 0");
+    holds(&mut session, "fs.statfsSync(root).blocks > 0");
+    holds(&mut session, "typeof fs.statfsSync(root).type === 'number'");
+    // the errno shape for a missing path
+    let report = caught(&mut session, "fs.statfsSync(root + '/absent')");
+    assert_eq!(
+        report,
+        format!("ENOENT|-2|statfs|{}/absent", dir.path_string())
+    );
+}
+
+#[test]
+fn fchmod_changes_the_mode_over_the_descriptor() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "var fd = fs.openSync(root + '/f.txt', 'w'); \
+             fs.fchmodSync(fd, 0o640); fs.closeSync(fd);",
+        )
+        .expect("the fchmod runs");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/f.txt').mode & 0o777) === 0o640",
+    );
+}
+
+#[test]
+fn the_sync_calls_answer_and_name_their_descriptor() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/synced.txt', 'x'); \
+             var fd = fs.openSync(root + '/synced.txt', 'r+'); \
+             globalThis.out = '' + fs.fsyncSync(fd) + ' ' + fs.fdatasyncSync(fd) + ' ' + (fs.ftruncateSync(fd, 1) === undefined); \
+             fs.closeSync(fd);",
+        )
+        .expect("the syncs run");
+    let answer = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the answer");
+    assert_eq!(answer, "undefined undefined true");
+    holds(&mut session, "fs.statSync(root + '/synced.txt').size === 1");
+    // a closed descriptor names its own syscall
+    let report = caught(&mut session, "fs.fdatasyncSync(fd)");
+    assert_eq!(report, "EBADF|-9|fdatasync|undefined");
+}
+
+#[test]
+fn unlink_and_rmdir_remove_their_own_paths() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/gone.txt', 'x'); \
+             fs.mkdirSync(root + '/gone-dir'); \
+             fs.unlinkSync(root + '/gone.txt'); \
+             fs.rmdirSync(root + '/gone-dir');",
+        )
+        .expect("the removals run");
+    // the paths answer their own errors afterwards
+    let file_report = caught(&mut session, "fs.readFileSync(root + '/gone.txt')");
+    assert_eq!(
+        file_report,
+        format!("ENOENT|-2|open|{}/gone.txt", dir.path_string())
+    );
+    let dir_report = caught(&mut session, "fs.readdirSync(root + '/gone-dir')");
+    assert_eq!(
+        dir_report,
+        format!("ENOENT|-2|scandir|{}/gone-dir", dir.path_string())
+    );
+}
+
+#[test]
+fn recursive_readdir_lists_the_joined_paths() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/top/inner', {recursive: true}); \
+             fs.writeFileSync(root + '/top/one.txt', '1'); \
+             fs.writeFileSync(root + '/top/inner/deep.txt', '2');",
+        )
+        .expect("the tree is made");
+    // the plain recursive read lists the joined paths, Node's shape
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/top', {recursive: true}).length === 3",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/top', {recursive: true}).indexOf('one.txt') >= 0",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/top', {recursive: true}).indexOf('inner/deep.txt') >= 0",
+    );
+    // the Dirents carry the basename and the parent (Node's `path`)
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/top', {recursive: true, withFileTypes: true})[1].name === 'inner'",
+    );
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/top', {recursive: true, withFileTypes: true})[1].path === root + '/top'",
+    );
+}
+
+#[test]
+fn open_reads_the_flag_letters_and_the_bits() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // 'a' writes at the end
+    session
+        .eval(
+            "fs.writeFileSync(root + '/flags.txt', 'one'); \
+             var fd = fs.openSync(root + '/flags.txt', 'a'); \
+             fs.writeSync(fd, 'two'); fs.closeSync(fd);",
+        )
+        .expect("the append runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/flags.txt', 'utf8')"),
+        "onetwo"
+    );
+
+    // 'wx' refuses an existing path
+    let report = caught(&mut session, "fs.openSync(root + '/flags.txt', 'wx')");
+    assert_eq!(
+        report,
+        format!("EEXIST|-17|open|{}/flags.txt", dir.path_string())
+    );
+
+    // the numeric bits create and truncate
+    session
+        .eval(
+            "fs.writeFileSync(root + '/bits.txt', 'to be replaced'); \
+             fd = fs.openSync(root + '/bits.txt', fs.constants.O_WRONLY | fs.constants.O_TRUNC); \
+             fs.writeSync(fd, 'bits'); fs.closeSync(fd);",
+        )
+        .expect("the bits run");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/bits.txt', 'utf8')"),
+        "bits"
+    );
+}
+
+#[test]
+fn write_sync_position_writes_where_asked() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/pos.txt', '0123456789'); \
+             var fd = fs.openSync(root + '/pos.txt', 'r+'); \
+             fs.writeSync(fd, 'AB', 2); fs.closeSync(fd);",
+        )
+        .expect("the positioned write runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/pos.txt', 'utf8')"),
+        "01AB456789"
+    );
+}
+
+#[test]
+fn mkdir_recursive_answers_the_first_level_it_made() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a fresh chain answers the first level it created, Node's own
+    // answer; an all-existing chain answers undefined
+    assert_eq!(
+        text(
+            &mut session,
+            "fs.mkdirSync(root + '/chain/a/b', {recursive: true})"
+        ),
+        format!("{}/chain", dir.path_string())
+    );
+    holds(
+        &mut session,
+        "fs.mkdirSync(root + '/chain/a/b', {recursive: true}) === undefined",
+    );
+}
+
+#[test]
+fn open_creates_with_the_mode_given() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "var fd = fs.openSync(root + '/mode.txt', 'w', 0o600); \
+             fs.closeSync(fd);",
+        )
+        .expect("the mode open runs");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/mode.txt').mode & 0o777) === 0o600",
+    );
+}
+
+#[test]
+fn a_freed_descriptor_is_lent_out_again() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let let_engine = engine;
+    let mut session = rooted(dir.path(), &let_engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/again.txt', 'recycled'); \
+             var first = fs.openSync(root + '/again.txt', 'r'); \
+             fs.closeSync(first); \
+             var second = fs.openSync(root + '/again.txt', 'r'); \
+             globalThis.out = '' + second + ' ' + fs.readSync(second, 9).length; \
+             fs.closeSync(second);",
+        )
+        .expect("the recycling runs");
+    let answer = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the answer");
+    assert_eq!(answer, "3 8");
+}
+
+#[test]
+fn readdir_of_a_file_answers_enotdir() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/afile.txt', 'x');")
+        .expect("the setup runs");
+    let report = caught(&mut session, "fs.readdirSync(root + '/afile.txt')");
+    assert_eq!(
+        report,
+        format!("ENOTDIR|-20|scandir|{}/afile.txt", dir.path_string())
+    );
+}
+
+#[test]
+fn read_of_a_directory_names_the_read() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.mkdirSync(root + '/adir');")
+        .expect("the setup runs");
+    // the errno is the read's own, and so is the syscall
+    let report = caught(&mut session, "fs.readFileSync(root + '/adir')");
+    assert_eq!(report, "EISDIR|-21|read|undefined");
+}
+
+#[test]
+fn truncate_of_a_missing_file_names_the_open() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.truncateSync(root + '/absent.txt', 3)");
+    assert_eq!(
+        report,
+        format!("ENOENT|-2|open|{}/absent.txt", dir.path_string())
+    );
+}
+
+#[test]
+fn a_bad_encoding_value_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/text.txt', 'x');")
+        .expect("the setup runs");
+    let report = caught(
+        &mut session,
+        "fs.readFileSync(root + '/text.txt', {encoding: 42})",
+    );
+    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    // Node's own, famously inverted, wording
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(root + '/text.txt', {encoding: 42}); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("invalid encoding"),
+        "the message says what is invalid: {message}"
+    );
+}
+
+#[test]
+fn a_null_byte_in_a_path_is_refused_at_the_door() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.readFileSync('/tmp/a\\0b.txt')");
+    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync('/tmp/a\\0b.txt'); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("null bytes"),
+        "the message names the fault: {message}"
+    );
+}
+
+#[test]
+fn the_encodings_answer_node_decodings() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // 35 f7 ff 00 41: the bytes every decoding below is measured on
+    session
+        .eval("fs.writeFileSync(root + '/b.bin', [0x35, 0xf7, 0xff, 0x00, 0x41]);")
+        .expect("the bytes are written");
+    let read = |session: &mut Session, encoding: &str| {
+        text(
+            session,
+            &format!("fs.readFileSync(root + '/b.bin', {encoding:?})"),
+        )
+    };
+    // utf8, its spellings, and the lossy replacement of bad bytes
+    assert_eq!(read(&mut session, "utf8"), "5\u{fffd}\u{fffd}\u{0}A");
+    assert_eq!(read(&mut session, "UTF8"), "5\u{fffd}\u{fffd}\u{0}A");
+    assert_eq!(read(&mut session, "utf-8"), "5\u{fffd}\u{fffd}\u{0}A");
+    // latin1 and its binary spelling: a byte a character
+    assert_eq!(read(&mut session, "latin1"), "5\u{f7}\u{ff}\u{0}A");
+    assert_eq!(read(&mut session, "binary"), "5\u{f7}\u{ff}\u{0}A");
+    // ascii: the high bit dropped
+    assert_eq!(read(&mut session, "ascii"), "5w\u{7f}\u{0}A");
+    // hex: lowercase, two digits a byte; base64: padded
+    assert_eq!(read(&mut session, "hex"), "35f7ff0041");
+    assert_eq!(read(&mut session, "HEX"), "35f7ff0041");
+    assert_eq!(read(&mut session, "base64"), "Nff/AEE=");
+    // an empty encoding is no encoding (Node answers the bytes); an
+    // object carries the encoding as its property
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/b.bin', {encoding: ''}).length === 5",
+    );
+    // with no encoding at all: the byte array
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/b.bin').length === 5",
+    );
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/b.bin', {encoding: 'hex'}) === '35f7ff0041'",
+    );
+}
+
+#[test]
+fn an_unknown_encoding_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/t.txt', 'x');")
+        .expect("the setup runs");
+    let report = caught(&mut session, "fs.readFileSync(root + '/t.txt', 'bogus')");
+    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(root + '/t.txt', 'bogus'); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("Received 'bogus'"),
+        "the message names the value: {message}"
+    );
+}
+
+#[test]
+fn writes_read_the_flag_and_mode_options() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the flag `r+` writes in place, not over
+    session
+        .eval(
+            "fs.writeFileSync(root + '/wf.txt', 'one'); \
+             fs.writeFileSync(root + '/wf.txt', 'XX', {flag: 'r+'});",
+        )
+        .expect("the flagged write runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/wf.txt', 'utf8')"),
+        "XXe"
+    );
+    // the mode a create makes the file with
+    session
+        .eval(
+            "fs.writeFileSync(root + '/wm.txt', 'x', {mode: 0o640}); \
+             fs.appendFileSync(root + '/wa.txt', 'a', {mode: 0o600}); \
+             fs.writeFileSync(root + '/wo.txt', 'x');",
+        )
+        .expect("the mode writes run");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/wm.txt').mode & 0o777) === 0o640",
+    );
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/wa.txt').mode & 0o777) === 0o600",
+    );
+    // without a mode, the create keeps the default the kernel's umask
+    // leaves of 0o666 — asserted relative to a plain openSync's answer
+    session
+        .eval("var fd = fs.openSync(root + '/plain.txt', 'w'); fs.closeSync(fd);")
+        .expect("the plain create runs");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/wo.txt').mode & 0o777) === (fs.statSync(root + '/plain.txt').mode & 0o777)",
+    );
+    // a write's flag answers its own error
+    let report = caught(
+        &mut session,
+        "fs.writeFileSync(root + '/wf.txt', 'x', {flag: 'wx'})",
+    );
+    assert_eq!(
+        report,
+        format!("EEXIST|-17|open|{}/wf.txt", dir.path_string())
+    );
+}
+
+#[test]
+fn mkdir_honors_the_mode_option() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.mkdirSync(root + '/md', {mode: 0o750});")
+        .expect("the mode mkdir runs");
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/md').mode & 0o777) === 0o750",
+    );
+}
+
+#[test]
+fn cp_copies_links_as_links_and_directory_modes() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/sm'); \
+             fs.writeFileSync(root + '/sm/f', 'x'); \
+             fs.symlinkSync(root + '/sm/f', root + '/sm/when'); \
+             fs.chmodSync(root + '/sm', 0o700); \
+             fs.cpSync(root + '/sm', root + '/sm-copy', {recursive: true});",
+        )
+        .expect("the tree copy runs");
+    // the link was copied as the link itself, Node's default
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/sm-copy/when').isSymbolicLink() === true",
+    );
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/sm-copy/when', 'utf8') === 'x'",
+    );
+    // the directory's mode rode along; the file kept its own
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/sm-copy').mode & 0o777) === 0o700",
+    );
+    holds(
+        &mut session,
+        "(fs.statSync(root + '/sm-copy/f').mode & 0o777) === (fs.statSync(root + '/sm/f').mode & 0o777)",
+    );
+    // a single link copies as a link too, without the tree
+    session
+        .eval("fs.cpSync(root + '/sm/when', root + '/one-link');")
+        .expect("the link copy runs");
+    holds(
+        &mut session,
+        "fs.lstatSync(root + '/one-link').isSymbolicLink() === true",
+    );
+    // a directory without recursive is Node's own refusal, its own
+    // code, its path (measured: no dest rides it)
+    let report = caught(&mut session, "fs.cpSync(root + '/sm', root + '/plain')");
+    assert_eq!(
+        report,
+        format!("ERR_FS_EISDIR|undefined|cp|{}/sm", dir.path_string())
+    );
+}
+
+#[test]
+fn copy_file_refuses_to_overwrite_when_asked() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/a.txt', 'one'); \
+             fs.writeFileSync(root + '/b.txt', 'two');",
+        )
+        .expect("the setup runs");
+    // COPYFILE_EXCL: the error carries both paths
+    let report = caught(
+        &mut session,
+        "fs.copyFileSync(root + '/a.txt', root + '/b.txt', fs.constants.COPYFILE_EXCL)",
+    );
+    assert_eq!(
+        report,
+        format!("EEXIST|-17|copyfile|{}/a.txt", dir.path_string())
+    );
+    let dest = text(
+        &mut session,
+        "'' + (function () { \
+             try { fs.copyFileSync(root + '/a.txt', root + '/b.txt', fs.constants.COPYFILE_EXCL); } \
+             catch (e) { return e.dest; } })()",
+    );
+    assert_eq!(dest, format!("{}/b.txt", dir.path_string()));
+    // without it, the copy overwrites
+    session
+        .eval("fs.copyFileSync(root + '/a.txt', root + '/b.txt');")
+        .expect("the plain copy runs");
+    assert_eq!(
+        text(&mut session, "fs.readFileSync(root + '/b.txt', 'utf8')"),
+        "one"
+    );
+}
+
+#[test]
+fn the_link_and_path_errors_carry_their_shapes() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/l.txt', 'x');")
+        .expect("the setup runs");
+    // a hard link onto an existing name: both paths ride the error
+    session
+        .eval("fs.linkSync(root + '/l.txt', root + '/l2.txt');")
+        .expect("the first link runs");
+    let report = caught(
+        &mut session,
+        "fs.linkSync(root + '/l.txt', root + '/l2.txt')",
+    );
+    assert_eq!(
+        report,
+        format!("EEXIST|-17|link|{}/l.txt", dir.path_string())
+    );
+    // a missing path: Node's realpath failure is the walk's own lstat
+    let real = caught(&mut session, "fs.realpathSync(root + '/absent')");
+    assert_eq!(
+        real,
+        format!("ENOENT|-2|lstat|{}/absent", dir.path_string())
+    );
+    // readlink's own syscall
+    let link_report = caught(&mut session, "fs.readlinkSync(root + '/absent')");
+    assert_eq!(
+        link_report,
+        format!("ENOENT|-2|readlink|{}/absent", dir.path_string())
+    );
+}
+
+#[test]
+fn rmdir_of_a_full_directory_answers_enotempty() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/full-dir'); \
+             fs.writeFileSync(root + '/full-dir/keep.txt', 'x');",
+        )
+        .expect("the setup runs");
+    let report = caught(&mut session, "fs.rmdirSync(root + '/full-dir')");
+    assert_eq!(
+        report,
+        format!("ENOTEMPTY|-39|rmdir|{}/full-dir", dir.path_string())
+    );
+    // the tree survives
+    holds(
+        &mut session,
+        "fs.existsSync(root + '/full-dir/keep.txt') === true",
+    );
+}
+
+#[test]
+fn the_blank_constructors_answer_node_blanks() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/s.txt', 'x');")
+        .expect("the setup runs");
+    // Node's blank Stats: every field undefined, the methods false
+    holds(&mut session, "fs.Stats().mode === undefined");
+    holds(&mut session, "fs.Stats().isFile() === false");
+    holds(&mut session, "fs.Stats().isDirectory() === false");
+    holds(&mut session, "fs.Dirent().name === undefined");
+    holds(&mut session, "fs.Dirent().isSymbolicLink() === false");
+    // a real one still answers
+    holds(
+        &mut session,
+        "fs.statSync(root + '/s.txt').isFile() === true",
+    );
+}
+
+#[test]
+fn rm_force_ignores_a_missing_path() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.writeFileSync(root + '/f.txt', 'x'); globalThis.out = '' + (fs.rmSync(root + '/gone.txt', {force: true}) === undefined) + ' ' + (fs.rmSync(root + '/f.txt', {force: true}) === undefined);",
+        )
+        .expect("the forced rms run");
+    let answer = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the answer");
+    assert_eq!(answer, "true true");
+    // a forced rm of a missing file is still nothing
+    holds(
+        &mut session,
+        "fs.rmSync(root + '/f.txt', {force: true}) === undefined",
+    );
+}

@@ -8,6 +8,7 @@
 //! - [`context_id`] — the id of a thread and of a message, carried over from the
 //!   earlier repository (`servyi/states`)
 //! - [`engine`] — the engine, and the host functions the script sees (2.1, 2.6)
+//! - [`fs`] — the file API of Node, as the script sees it (2.6, #24)
 //! - [`script`] — how a value leaves the script: by name (2.3)
 //! - [`llm`] — the LLM a thread asks (2.2, 2.9)
 //! - [`recompile`] — the patch mechanics of a recompile (2.7)
@@ -21,6 +22,7 @@
 pub mod context;
 pub mod context_id;
 pub mod engine;
+pub mod fs;
 pub mod llm;
 pub mod recompile;
 pub mod script;
