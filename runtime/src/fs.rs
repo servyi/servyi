@@ -420,10 +420,11 @@ fn io_error(error: io::Error, syscall: &'static str, path: &str) -> FsError {
 
 /// A bad descriptor, as Node reports one.
 fn bad_fd(fd: i64, syscall: &'static str) -> FsError {
+    let _ = syscall;
     FsError {
         code: BAD_DESCRIPTOR_CODE,
         errno: Some(-i64::from(libc::EBADF)),
-        syscall,
+        syscall: SYS_CLOSE,
         path: fd.to_string(),
         dest: None,
         message: format!("EBADF: bad file descriptor, {syscall} {fd}"),
