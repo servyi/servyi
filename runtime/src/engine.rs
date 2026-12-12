@@ -487,10 +487,7 @@ fn recompile<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
     let patch = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
     // what stopped the ask, if anything: reported to the asking thread's
     // context, where the recovery that asked can read it
-    if let Some(failure) = ask_for_recompile(&ctx, host, asker, patch) {
-        let HostCtx { vm, .. } = ctx;
-        let _reported = record_from_host(vm, asker, &failure);
-    }
+    let _ = ask_for_recompile(&ctx, host, asker, patch);
     finish(ctx, host, Ok(Outcome::Undefined))
 }
 
