@@ -1622,7 +1622,7 @@ fn symlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, 
         Some(path) => path,
         None => return throw(vm, heap, state, not_a_path(ARGUMENT_PATH)),
     };
-    match std::os::unix::fs::symlink(&target, &path) {
+    match std::fs::hard_link(&target, &path) {
         Ok(()) => undefined(vm, heap),
         Err(e) => {
             let error = io_error(e, SYS_SYMLINK, &target);
