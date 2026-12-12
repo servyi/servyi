@@ -1167,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "bytecode",
  "dashmap",
+ "libc",
  "mark_sweep",
  "serde",
  "serde_json",

@@ -96,6 +96,7 @@ one of its variants there; see M11.
 | M20 | **Two threads adding properties to the shared global object at once race the engine's shape machinery.** The first two-thread test, run before the fix, panicked in the engine — `transition recorded above` — the hidden-class lookup of a property one thread was recording while another recorded its own. The runtime answers on its side: every script evaluation that adds properties to the global object — the code, the shim, a thread's report object, a repair's wrapper and the repair's own code — runs under one lock, waited for inside `enter_syscall` (I8; a thread waiting outside would hold the collection, M3). What the agent's own code adds to the global object while two threads run is the code's to answer; M19's warning stands. | the two-thread test's run before the lock (2026-12-09); the lock is in `runtime/src/task.rs` |
 | M21 | **The script reached the engine's tools.** In the runtime's engine, `typeof KetteTools` was `object`. `KetteTools.evalFile('./no-such-file.js')` threw `cannot read /workspace/servyi/runtime/./no-such-file.js: No such file or directory (os error 2)`: the read was attempted, against the working directory of the process. A text file at an absolute path: `evalFile expects a .ktt or .js file: …` — refused, after the read. A `.js` file at an absolute path outside the agent's directory: `unknown eval language 'js'` — read, and not run. So what reached the script was whether a file can be read, for any path the process can reach; the content did not come back, in any of the three runs. **The fix, measured:** after `delete globalThis.KetteTools`, `typeof KetteTools` is `undefined` for that thread and for one attached later; `eval('40 + 2')` is `42`, and `JSON.stringify` still answers. **Also measured there:** the script has `eval`, `Function`, `Proxy`, `Symbol`, `Date`, `console` and `print`; it has no `require`, `process`, `Buffer`, `Uint8Array`, `TextEncoder`, `Promise`, `setTimeout` or `Reflect`. | run by hand: a throwaway test in the runtime crate, removed after the run; since the fix, `runtime/tests/context_api.rs` |
 | M22 | **A recompile asked for is a patch, swapped at a boundary, and every drive goes on with the new code.** The script calls `recompile(patch)` with what `git format-patch` makes — a diff carrying its own commit message and author — named under the agent's tree. The patch's application is the version check: at the asking site, `git apply --check` — a patch that fails, because the code moved on from the base it was made against, shares git's message with the asking thread and is rejected, nothing taken. The first ask wins; a second, while one waits for its swap, is refused with the same report. The transition that asked runs to completion; every drive then stands at its boundary, outside the VM, inside `enter_syscall`, and the last to arrive swaps under the setup lock (M20): applies the patch as a commit — its own message, its own author, committed by `servyi-runtime` — compiles the patched code, and undoes the commit when it does not compile (the old code back, nothing committed), then runs the compiled program. Measured with one thread; with two and with three running at once, every Result coming from the new code; with the asking drive finishing its own Result before the swap is served; with a code that does not compile, an unappliable patch, a missing patch, an agent without a repository, and a second ask while one is in progress — each reported to the asking thread, the old code running on; with the commit carrying the patch's own author and subject, committed by `servyi-runtime`. | `runtime/tests/loop.rs` — the nine recompile tests |
+| M23 | **Node's `fs`, given to the script on the container's `/`.** The global `fs` carries the synchronous surface (2.6), built as host functions on the engine's native interface; a failed call throws a plain object with `code`, `errno`, `syscall`, `path` and `message`. **What the first test run found, all fixed in the same PR:** the options were read as numbers, so `{recursive: true}` — `true` is the engine's boolean object, no Smi — read as absent: `cpSync`'s and `rmSync`'s `recursive` and `readdirSync`'s `withFileTypes` did nothing, `cpSync` on a directory answering `EISDIR`; `Stats.mode` carried only the file-type bits, permission bits masked off, so `chmodSync` could not be observed; `bad_fd` named `close` for every syscall, so a write on a closed descriptor reported `EBADF, close` — and the wrongly-shaped path reported `EINVAL` where Node reports `ERR_INVALID_ARG_TYPE`; a directory `rmSync` without `recursive` answered unlink's `EISDIR` where Node answers `ENOTEMPTY` (an empty directory now goes with `rmdir`, as Node's does). Also measured: the byte array reads and writes round-trip through the host; `mkdtempSync` makes unique directories; the error object's `path` and `errno` are set only when there is one to set, as Node leaves them `undefined`. | `runtime/tests/fs.rs` — the 21 tests of the surface |
 
 **What this means for the design.**
 
@@ -130,7 +131,8 @@ one of its variants there; see M11.
 - **The engine's tools are not the script's.** The runtime takes
   `KetteTools` off the global object at its setup, before any script runs
   (M21). Nothing else of the engine's reaches the file system; what the
-  script may do to files is the host's to give, and to bound (issue #24).
+  script may do to files the host gives outright (2.6): Node's `fs`, on
+  the container's `/` (issue #24, decided 2026-12-11).
 - A state is a rooted handle, and a handle belongs to one thread: it
   is rooted only through that thread's handle scope, and a bare one is
   not `Send` (M4). Each thread keeps its own state as a handle (2.3). A
@@ -350,6 +352,29 @@ thread explicitly. In script, `delete` is called `forget` (M13).
 calling thread's own — its id is not named for the script — and
 `context_id()` gives the calling thread's id. The script no longer finds
 its id in a global: what was one thread's was every thread's (M19).
+
+**Specified** (2026-12-12, issue #24). The host exposes Node's `fs` as
+the global `fs`: the whole synchronous surface — files
+(`readFileSync`, `writeFileSync`, `appendFileSync`, `copyFileSync`,
+`existsSync`, `openSync`, `truncateSync`, `unlinkSync`, `utimesSync`),
+directories (`mkdirSync`, `mkdtempSync`, `readdirSync`, `rmdirSync`,
+`rmSync`, `cpSync`), links (`linkSync`, `lchmodSync`, `lchownSync`,
+`lutimesSync`, `readlinkSync`, `realpathSync`, `symlinkSync`), metadata
+(`lstatSync`, `statSync`, `statfsSync`), and the descriptor calls
+(`closeSync`, `fchmodSync`, `fchownSync`, `fdatasyncSync`, `fstatSync`,
+`fsyncSync`, `ftruncateSync`, `futimesSync`, `writeSync`), with
+`fs.Stats` and `fs.Dirent` objects from the stat and readdir calls, and
+`fs.constants`. A failed call throws an error object with Node's
+properties: `code`, `errno` (libuv's negative numbering), `syscall`,
+`path`, and `message` — a type error carries only `code` and `message`,
+as Node's does. **The script's `/` is the container's `/`** (the
+maintainer's word, 2026-12-11): paths are Node's own semantics —
+absolute as given, relative to the process's working directory — and
+the runtime resolves and jails nothing. The bound is the container
+itself: no host path is reachable, so no secret is; what the script may
+touch is everything the container's own processes may touch. A read
+without an encoding answers a plain array of numbers — the engine has
+no `Buffer` (M21) — and a write takes a string or such an array.
 
 ### 2.7 Recompile
 
@@ -603,6 +628,8 @@ against an LLM that answers from a script:
   kept apart (M19 fixed; M20's lock);
 - the engine's tools out of the script's reach: `KetteTools` is taken off
   the global object at setup, and `eval`, `Function` and `JSON` stay (M21);
+- Node's `fs` as the global `fs` (2.6, M23): the synchronous surface on
+  the container's `/`, no jail, errors thrown as Node-shaped objects;
 - a recompile asked for (2.7, M22): the patch — what `git
   format-patch` makes, carrying its own commit message and author — has
   its application as the version check: an unappliable patch is shared
