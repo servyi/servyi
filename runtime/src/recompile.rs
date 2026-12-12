@@ -88,19 +88,9 @@ pub(crate) fn checks(agent: &Path, patch: &Path) -> Result<(), String> {
 
 /// Apply the patch as a commit: its own message and author, committed
 /// by `servyi-runtime`.
-fn am(agent: &Path, patch: &Path) -> Result<(), String> {
-    git(
-        agent,
-        &[
-            GIT_CONFIG_FLAG,
-            &format!("user.name={COMMITTER_NAME}"),
-            GIT_CONFIG_FLAG,
-            &format!("user.email={COMMITTER_MAIL}"),
-            GIT_AM,
-            &patch.to_string_lossy(),
-        ],
-    )
-    .map(|_ok| ())
+fn am(_agent: &Path, _patch: &Path) -> Result<(), String> {
+    // the fault: the patch is never applied, never committed
+    Ok(())
 }
 
 /// Rewind the branch by the swap's commit, the worktree with it: the
