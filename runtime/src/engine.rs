@@ -45,17 +45,23 @@ pub struct Host {
     threads: DashMap<u64, Arc<ContextId>>,
     /// What a host function could not do. The host drains it.
     failures: Mutex<Vec<String>>,
-    /// The recompile barrier (2.7, I4): the drives running now, how many
-    /// of them stand at their boundary, and the recompile asked for, if
-    /// any — by the engine id of the thread that asked, for the report of
-    /// a code that does not compile.
-    drives: Mutex<Drives>,
-    /// Wakes the drives standing at the recompile boundary.
-    released: Condvar,
+    /// The recompile barrier (2.7, I4), shared with every drive's
+    /// [`Drive`] guard.
+    barrier: Arc<Barrier>,
 }
 
 /// No drive stands at the recompile boundary: the swap is over.
 const NO_DRIVE_STANDING: usize = 0;
+
+/// The recompile barrier's shared state (2.7, I4): what the drives and
+/// the host see together.
+#[derive(Debug, Default)]
+struct Barrier {
+    /// The barrier's state.
+    state: Mutex<Drives>,
+    /// Wakes the drives standing at the boundary.
+    released: Condvar,
+}
 
 /// The state of the recompile barrier.
 #[derive(Debug, Default)]
@@ -64,9 +70,9 @@ struct Drives {
     running: usize,
     /// Those of them standing at the recompile boundary.
     parked: usize,
-    /// The recompile asked for, when one is: the patch to apply, the
-    /// message to commit it under, and the engine id of the asking
-    /// thread — the one the failures are reported to.
+    /// The recompile asked for, when one is: the patch to apply, and the
+    /// engine id of the asking thread — the one the failures are
+    /// reported to.
     pending: Option<Pending>,
 }
 
@@ -77,8 +83,6 @@ pub(crate) struct Pending {
     pub(crate) asker: u64,
     /// The patch, as the script named it — under the agent's tree.
     pub(crate) patch: String,
-    /// The commit message, or `None` for the patch's name.
-    pub(crate) message: Option<String>,
 }
 
 impl Host {
@@ -111,35 +115,52 @@ impl Host {
         )
     }
 
-    /// A drive begins: it counts at the recompile barrier until it ends.
-    fn drive_begins(&self) {
-        let mut drives = self
-            .drives
+    /// The ask of a drive's native (2.7): a native executing is inside a
+    /// drive's transition, whose guard stands on the Rust stack that
+    /// called it — the ask is [`Drive::request`] against the barrier
+    /// that guard holds.
+    fn ask_of_drive(&self, pending: Pending) -> Result<(), String> {
+        Drive::request(&self.barrier, pending)
+    }
+}
+
+/// One drive's hold on the recompile barrier (2.7, I4): taken by
+/// [`Engine::drive`], which counts the drive in as the guard is made —
+/// and released when the guard is dropped, however the drive ends. The
+/// count's two ends live here, and nowhere else: a panic unwinds through
+/// the `Drop`, so the count cannot be left wrong. Every drive-related
+/// function is a method on the guard: asking for the swap, reading what
+/// is asked, standing at the boundary, and releasing it.
+pub(crate) struct Drive {
+    barrier: Arc<Barrier>,
+}
+
+impl Drive {
+    /// Count a drive in, holding the barrier it joins: the guard's own
+    /// constructor, called by [`Engine::drive`].
+    fn begin(barrier: &Arc<Barrier>) -> Self {
+        let mut drives = barrier
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         drives.running += 1;
+        Self {
+            barrier: Arc::clone(barrier),
+        }
     }
 
-    /// A drive ends: whoever stands at the boundary re-checks whether all
-    /// that remain are standing there.
-    fn drive_ends(&self) {
-        let mut drives = self
-            .drives
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        drives.running = drives.running.saturating_sub(1);
-        self.released.notify_all();
-    }
-
-    /// `recompile()`, asked for by `pending` (2.7): the swap is not
-    /// immediate — the transition that asked runs to completion, and the
-    /// drive stands at its next boundary until the code is replaced. The
-    /// first ask wins: a second, while one is waiting for its swap, is
-    /// refused — the asking thread is told a code change is already in
-    /// progress.
-    fn request_recompile(&self, pending: Pending) -> Result<(), String> {
-        let mut drives = self
-            .drives
+    /// The ask for a recompile (2.7): the swap is not immediate — the
+    /// transition that asked runs to completion, and the drive stands at
+    /// its next boundary until the code is replaced. The first ask wins:
+    /// a second, while one is waiting for its swap, is refused — the
+    /// asking thread is told a code change is already in progress.
+    /// A drive asks from its native, `recompile()`, which executes
+    /// inside a transition but cannot reach the guard on the Rust stack
+    /// above it — so the ask is made against the barrier the guard
+    /// holds, and it is the guard's own function that does it.
+    fn request(barrier: &Barrier, pending: Pending) -> Result<(), String> {
+        let mut drives = barrier
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if drives.pending.is_some() {
@@ -150,21 +171,23 @@ impl Host {
     }
 
     /// The recompile asked for, when one is.
-    fn recompile_asked(&self) -> Option<Pending> {
-        self.drives
+    pub(crate) fn asked(&self) -> Option<Pending> {
+        self.barrier
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending
             .clone()
     }
 
-    /// Stand at the recompile boundary, inside `enter_syscall` (2.7, I4).
-    /// `true` for the one drive that found every other standing there —
-    /// it replaces the code and calls [`Host::recompile_done`]; `false`
+    /// Stand at the recompile boundary, inside `enter_syscall` (2.7,
+    /// I4). `true` for the one drive that found every other standing
+    /// there — it replaces the code and calls [`Drive::done`]; `false`
     /// for the rest, released by that call.
-    fn stand_at_recompile(&self) -> bool {
+    pub(crate) fn stand(&self) -> bool {
         let mut drives = self
-            .drives
+            .barrier
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if drives.pending.is_none() {
@@ -179,6 +202,7 @@ impl Host {
                 return true;
             }
             drives = self
+                .barrier
                 .released
                 .wait(drives)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -187,26 +211,27 @@ impl Host {
 
     /// The code was replaced — or could not be: the drives standing at
     /// the boundary go on.
-    fn recompile_done(&self) {
+    pub(crate) fn done(&self) {
         let mut drives = self
-            .drives
+            .barrier
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         drives.pending = None;
         drives.parked = NO_DRIVE_STANDING;
-        self.released.notify_all();
+        self.barrier.released.notify_all();
     }
 }
 
-/// One drive's hold on the recompile barrier: taken by [`Engine::drive`],
-/// released when the drive ends — however it ends.
-pub(crate) struct Drive<'e> {
-    engine: &'e Engine,
-}
-
-impl Drop for Drive<'_> {
+impl Drop for Drive {
     fn drop(&mut self) {
-        self.engine.drive_ends_inner();
+        let mut drives = self
+            .barrier
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drives.running = drives.running.saturating_sub(1);
+        self.barrier.released.notify_all();
     }
 }
 
@@ -460,10 +485,9 @@ fn recompile<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
     let host = ctx.runtime::<Host>();
     let asker = ctx.state.id();
     let patch = argument(&*ctx.heap, &args, FIRST_ARGUMENT);
-    let message = argument(&*ctx.heap, &args, SECOND_ARGUMENT);
     // what stopped the ask, if anything: reported to the asking thread's
     // context, where the recovery that asked can read it
-    if let Some(failure) = ask_for_recompile(&ctx, host, asker, patch, message) {
+    if let Some(failure) = ask_for_recompile(&ctx, host, asker, patch) {
         let HostCtx { vm, .. } = ctx;
         let _reported = record_from_host(vm, asker, &failure);
     }
@@ -478,7 +502,6 @@ fn ask_for_recompile(
     host: &Host,
     asker: u64,
     patch: Option<String>,
-    message: Option<String>,
 ) -> Option<String> {
     let Ok((store, _thread)) = caller(ctx) else {
         return None;
@@ -497,12 +520,7 @@ fn ask_for_recompile(
     if let Err(failed) = recompile::checks(&agent, &patch_file) {
         return Some(format!("the patch does not apply: {failed}"));
     }
-    host.request_recompile(Pending {
-        asker,
-        patch,
-        message,
-    })
-    .err()
+    host.ask_of_drive(Pending { asker, patch }).err()
 }
 
 /// `get_content(msg ctx id) -> string`: the full text of the message, or
@@ -602,36 +620,12 @@ impl Engine {
         self.vm.runtime::<Host>().drain()
     }
 
-    /// A drive begins: it counts at the recompile barrier until it ends
-    /// (2.7, I4). The count is held by a [`Drive`] guard, so a drive that
-    /// panics cannot leave it wrong.
-    pub(crate) fn drive(&self) -> Drive<'_> {
-        self.vm.runtime::<Host>().drive_begins();
-        Drive { engine: self }
-    }
-
-    /// A drive ended: whoever stands at the boundary re-checks whether all
-    /// that remain are standing there.
-    fn drive_ends_inner(&self) {
-        self.vm.runtime::<Host>().drive_ends();
-    }
-
-    /// The recompile asked for, when one is: the patch, the message, and
-    /// the asking thread to report to.
-    pub(crate) fn recompile_asked(&self) -> Option<Pending> {
-        self.vm.runtime::<Host>().recompile_asked()
-    }
-
-    /// Stand at the recompile boundary (2.7, I4): `true` for the one
-    /// drive that found every other standing there.
-    pub(crate) fn stand_at_recompile(&self) -> bool {
-        self.vm.runtime::<Host>().stand_at_recompile()
-    }
-
-    /// The code was replaced — or could not be: the drives standing at
-    /// the boundary go on.
-    pub(crate) fn recompile_done(&self) {
-        self.vm.runtime::<Host>().recompile_done();
+    /// A drive counts at the recompile barrier until it ends (2.7, I4):
+    /// the count is taken as the guard is made and released when it is
+    /// dropped — however the drive ends. The drive's functions — asking,
+    /// standing, releasing — are the guard's methods.
+    pub(crate) fn drive(&self) -> Drive {
+        Drive::begin(&self.vm.runtime::<Host>().barrier)
     }
 
     /// The context store the host functions keep.

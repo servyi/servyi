@@ -1,12 +1,12 @@
 //! The patch mechanics of a recompile (`docs/design.md`, 2.7).
 //!
-//! The script names a patch — a git diff against the committed code —
-//! and the patch's application is the version check: a patch that
-//! applies cleanly matches the code as it is; one that fails, because
-//! the code moved on from the base it was made against, is shared with
-//! the asking thread and rejected. The swap applies the patch, commits
-//! the result (`servyi-runtime` is the author), and runs the compiled
-//! program.
+//! The script names a patch — what `git format-patch` makes, a diff with
+//! its commit message and its author — and the patch's application is
+//! the version check: a patch that applies cleanly matches the code as
+//! it is; one that fails, because the code moved on from the base it
+//! was made against, is shared with the asking thread and rejected. The
+//! swap applies the patch as a commit — its own message, its own author,
+//! committed by `servyi-runtime` — and runs the compiled program.
 //!
 //! The agent directory is a git repository (2.10); until the binary
 //! ensures that itself (#27), a directory that is not one is a swap
@@ -15,10 +15,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The name the swap's commits carry.
-const COMMIT_AUTHOR_NAME: &str = "servyi-runtime";
-/// The mail address the swap's commits carry.
-const COMMIT_AUTHOR_MAIL: &str = "servyi-runtime@agent";
+/// The name the swap commits under — the committer, for the patch
+/// carries its own author.
+const COMMITTER_NAME: &str = "servyi-runtime";
+/// The mail address the swap commits under.
+const COMMITTER_MAIL: &str = "servyi-runtime@agent";
 /// The command that works the agent's repository.
 const REPOSITORY_TOOL: &str = "git";
 /// git's word for the repository to work in.
@@ -27,14 +28,14 @@ const GIT_IN: &str = "-C";
 const GIT_APPLY: &str = "apply";
 /// git's word for applying without touching anything.
 const GIT_CHECK: &str = "--check";
-/// git's word for putting a file back as committed.
-const GIT_CHECKOUT: &str = "checkout";
-/// git's word for separating paths from options.
-const GIT_PATHS_AFTER: &str = "--";
-/// git's word for committing.
-const GIT_COMMIT: &str = "commit";
-/// git's word for the commit message flag.
-const GIT_MESSAGE_FLAG: &str = "-m";
+/// git's word for applying a mailed patch as a commit.
+const GIT_AM: &str = "am";
+/// git's word for rewinding the branch.
+const GIT_RESET: &str = "reset";
+/// git's word for a hard reset — the worktree with it.
+const GIT_HARD: &str = "--hard";
+/// How far the undo rewinds: the swap's commit, one back.
+const GIT_HEAD_TO_PARENT: &str = "HEAD~1";
 /// git's word for a one-shot configuration.
 const GIT_CONFIG_FLAG: &str = "-c";
 
@@ -85,92 +86,82 @@ pub(crate) fn checks(agent: &Path, patch: &Path) -> Result<(), String> {
     git(agent, &[GIT_APPLY, GIT_CHECK, &patch.to_string_lossy()]).map(|_ok| ())
 }
 
-/// Apply the patch for real.
-fn apply(agent: &Path, patch: &Path) -> Result<(), String> {
-    git(agent, &[GIT_APPLY, &patch.to_string_lossy()]).map(|_ok| ())
-}
-
-/// Put the code back as it was committed: the escape when the patched
-/// code does not compile, or the commit fails — the old code stays.
-fn revert(agent: &Path) -> Result<(), String> {
-    git(
-        agent,
-        &[GIT_CHECKOUT, GIT_PATHS_AFTER, crate::context::CODE_FILE],
-    )
-    .map(|_ok| ())
-}
-
-/// Commit the applied code, as `servyi-runtime`, with the message the
-/// asking thread chose (or the patch's name). The commit is the record:
-/// the patch's diff, against the base it applied to.
-pub(crate) fn commit(agent: &Path, message: &str) -> Result<String, String> {
+/// Apply the patch as a commit: its own message and author, committed
+/// by `servyi-runtime`.
+fn am(agent: &Path, patch: &Path) -> Result<(), String> {
     git(
         agent,
         &[
             GIT_CONFIG_FLAG,
-            &format!("user.name={COMMIT_AUTHOR_NAME}"),
+            &format!("user.name={COMMITTER_NAME}"),
             GIT_CONFIG_FLAG,
-            &format!("user.email={COMMIT_AUTHOR_MAIL}"),
-            GIT_COMMIT,
-            GIT_MESSAGE_FLAG,
-            message,
-            GIT_PATHS_AFTER,
-            crate::context::CODE_FILE,
+            &format!("user.email={COMMITTER_MAIL}"),
+            GIT_AM,
+            &patch.to_string_lossy(),
         ],
     )
+    .map(|_ok| ())
 }
 
-/// The swap of one recompile, in the agent's repository — in the order
-/// the design rules (2.7): apply the patch, check that the patched code
-/// compiles, commit it, and only then let it run. The phases are
-/// separate so the compile failure comes before the commit: the old
-/// code is put back, nothing is committed, and the failure is the
-/// asking thread's to read.
+/// Rewind the branch by the swap's commit, the worktree with it: the
+/// escape when the patched code does not compile — the old code back,
+/// nothing committed.
+fn undo(agent: &Path) {
+    let _ = git(
+        agent,
+        &[
+            GIT_CONFIG_FLAG,
+            &format!("user.name={COMMITTER_NAME}"),
+            GIT_CONFIG_FLAG,
+            &format!("user.email={COMMITTER_MAIL}"),
+            GIT_RESET,
+            GIT_HARD,
+            GIT_HEAD_TO_PARENT,
+        ],
+    );
+}
+
+/// The swap of one recompile, in the agent's repository: apply the
+/// patch as a commit — its own message, its own author, committed by
+/// `servyi-runtime` — and answer the new code to compile and run. The
+/// commit is undone when the patched code does not compile: the old
+/// code back, nothing committed, the failure the asking thread's to
+/// read. It all happens under the setup lock at the boundary, so no
+/// drive meets the commit that is about to be undone.
 pub(crate) struct Swap {
     agent: PathBuf,
     patch: PathBuf,
-    message: String,
 }
 
 impl Swap {
     /// One swap: the patch `patch` (already named under the agent's
-    /// tree), committed with `message`.
-    pub(crate) fn new(agent: &Path, patch: &Path, message: &str) -> Self {
+    /// tree).
+    pub(crate) fn new(agent: &Path, patch: &Path) -> Self {
         Self {
             agent: agent.to_path_buf(),
             patch: patch.to_path_buf(),
-            message: message.to_string(),
         }
     }
 
-    /// Apply the patch, and answer the new code to compile. On failure
-    /// the code is left as it was — the patch never applied, or applied
-    /// and reverted.
+    /// Apply the patch as a commit, and answer the new code to compile.
+    /// The base may have moved since the request: the check runs again
+    /// here, where every drive stands at the boundary.
     pub(crate) fn apply(&self) -> Result<String, String> {
-        // the base may have moved since the request: the check runs
-        // again here, where every drive stands at the boundary
         checks(&self.agent, &self.patch)?;
-        apply(&self.agent, &self.patch)?;
+        am(&self.agent, &self.patch)?;
         match std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE)) {
             Ok(code) => Ok(code),
             Err(e) => {
-                let _ = revert(&self.agent);
+                undo(&self.agent);
                 Err(format!("the patched code cannot be read: {e}"))
             }
         }
     }
 
-    /// Put the code back as it was committed: the escape when the
-    /// patched code does not compile, or the commit fails — the old code
-    /// stays, nothing is committed.
-    pub(crate) fn revert(&self) {
-        let _ = revert(&self.agent);
-    }
-
-    /// Commit the applied code, as `servyi-runtime`, with the message.
-    /// Only for code that applied and compiled: the commit is the record
-    /// of a swap that happened.
-    pub(crate) fn commit(&self) -> Result<String, String> {
-        commit(&self.agent, &self.message)
+    /// Rewind the swap's commit, the worktree with it: the escape when
+    /// the patched code does not compile — the old code back, nothing
+    /// committed.
+    pub(crate) fn undo(&self) {
+        undo(&self.agent);
     }
 }

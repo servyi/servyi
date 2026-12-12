@@ -158,9 +158,13 @@ impl Runner {
         };
         // this drive counts at the recompile barrier until it ends (2.7) —
         // as a guard, so a drive that panics cannot leave the count wrong
-        // and keep the others waiting at a later boundary
-        let _drive = self.engine.drive();
-        session.scope(|thread, scope| self.drive(thread, &scope, &within, initial))
+        // and keep the others waiting at a later boundary. The barrier's
+        // functions are the guard's methods; the loop gets the guard.
+        let drive = self.engine.drive();
+        let driven =
+            session.scope(|thread, scope| self.drive(thread, &scope, &within, initial, &drive));
+        drop(drive);
+        driven
     }
 
     /// The loop, in the thread's outermost handle scope (2.3).
@@ -170,6 +174,7 @@ impl Runner {
         scope: &HandleScope<'_>,
         within: &Within<'_>,
         initial: &str,
+        drive: &engine::Drive,
     ) -> Result<String, String> {
         let Within { name, id, .. } = *within;
         // where the thread starts: an earlier run's state, else `initial`
@@ -218,7 +223,7 @@ impl Runner {
             let kind = text(t, scope, report, OUTCOME_KIND_PROPERTY)?;
             // a recompile was asked for: the transition that asked has
             // completed — wait here for the swap (2.7, I4)
-            self.recompile_at_boundary(t, within)?;
+            self.recompile_at_boundary(t, within, drive)?;
             match kind.as_str() {
                 OUTCOME_ASK => {
                     let prompt = text(t, scope, report, PROMPT_PROPERTY)?;
@@ -267,15 +272,20 @@ impl Runner {
     /// A request whose drive ends on an error before its boundary — a
     /// transition that asks and then throws — is left pending; the next
     /// boundary that comes serves it.
-    fn recompile_at_boundary(&self, t: &mut Thread, within: &Within<'_>) -> Result<(), String> {
-        let swap = self.host(t, || Ok(self.engine.stand_at_recompile()))?;
+    fn recompile_at_boundary(
+        &self,
+        t: &mut Thread,
+        within: &Within<'_>,
+        drive: &engine::Drive,
+    ) -> Result<(), String> {
+        let swap = self.host(t, || Ok(drive.stand()))?;
         if !swap {
             return Ok(());
         }
         // every other drive stands at the boundary: the code is replaced
         // here, under the setup lock (M20)
         let Within { vm, .. } = *within;
-        let pending = self.engine.recompile_asked();
+        let pending = drive.asked();
         // the ask's own checks ran at its call site; the swap re-checks,
         // for the code may have moved since — apply, commit, run, and any
         // failure goes to the asking thread's context with the old code
@@ -305,13 +315,9 @@ impl Runner {
                 }
                 if failure.is_none() {
                     if let Some(patch_file) = &patch_file {
-                        let message = pending.message.clone().unwrap_or_else(|| {
-                            format!("recompile: {}", file_name_of(&pending.patch))
-                        });
                         let swap = recompile::Swap::new(
                             patch_file.parent().expect("the agent directory"),
                             patch_file,
-                            &message,
                         );
                         match swap.apply() {
                             Ok(code) => swap_code = Some((code, swap)),
@@ -320,9 +326,10 @@ impl Runner {
                     }
                 }
             }
-            // the swapped code is compiled BEFORE it is committed: a
-            // patched code that does not compile leaves the old code in
-            // place, nothing committed (2.7)
+            // the patched code is compiled after the swap's commit, and
+            // the commit undone when it does not compile: the old code
+            // back, nothing committed (2.7) — all under the setup lock,
+            // so no drive meets the commit that is about to be undone
             if let Some((code, swap)) = swap_code.take() {
                 match <JavascriptCompiler as Compiler>::compile(
                     vm,
@@ -330,19 +337,13 @@ impl Runner {
                     SourceMode::Script,
                     vm.source_info(),
                 ) {
-                    Ok(program) => match swap.commit() {
-                        Ok(_committed) => {
-                            if let Err(e) = script::run_program(t, program) {
-                                failure = Some(format!("the new code does not run: {e}"));
-                            }
+                    Ok(program) => {
+                        if let Err(e) = script::run_program(t, program) {
+                            failure = Some(format!("the new code does not run: {e}"));
                         }
-                        Err(failed) => {
-                            swap.revert();
-                            failure = Some(format!("the swap's commit failed: {failed}"));
-                        }
-                    },
+                    }
                     Err(e) => {
-                        swap.revert();
+                        swap.undo();
                         failure = Some(format!("{CTX_COMPILE}: {e}"));
                     }
                 }
@@ -369,7 +370,7 @@ impl Runner {
             drop(_one_at_a_time);
         }
         // whatever happened, the drives standing at the boundary go on
-        self.engine.recompile_done();
+        drive.done();
         if let (Some(pending), Some(failure)) = (pending, failure) {
             self.host(t, || {
                 engine::record_from_host(vm, pending.asker, &failure).map(|_message| ())
@@ -499,14 +500,6 @@ fn text(
 }
 
 const LF: &str = "\n";
-
-/// The file's own name, as the commit message names the patch by default.
-fn file_name_of(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string())
-}
 
 /// The first JavaScript block of `reply`: what stands between a line that
 /// opens a `js` fence and the line that closes it. `None` when the reply

@@ -676,49 +676,57 @@ fn commit_code(dir: &Path) {
 /// The patch that turns the committed code into `to`, as git itself
 /// makes it — the diff of the two, with the file returned to the
 /// committed code afterwards.
-fn patch_from(dir: &Path, to: &str) -> String {
+fn patch_from(dir: &Path, to: &str, subject: &str) -> String {
     let agent = dir.join(RUNTIME_DIR);
     std::fs::write(agent.join(CODE), to).expect("the new code is written");
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(&agent)
-        .args(["diff", "--", CODE])
+        .args(["-c", "user.name=the model", "-c", "user.email=model@agent"])
+        .args(["commit", "-q", "-m", subject, "--", CODE])
         .output()
         .expect("git runs");
-    assert!(out.status.success(), "git diff failed");
-    let checkout = std::process::Command::new("git")
+    assert!(
+        out.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = std::process::Command::new("git")
         .arg("-C")
         .arg(&agent)
-        .args(["checkout", "--", CODE])
+        .args(["format-patch", "-1", "--stdout"])
         .output()
         .expect("git runs");
-    assert!(checkout.status.success(), "git checkout failed");
+    assert!(out.status.success(), "format-patch failed");
+    let reset = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["reset", "-q", "--hard", "HEAD~1"])
+        .output()
+        .expect("git runs");
+    assert!(reset.status.success(), "git reset failed");
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// The author line of the swap's commit, as `git log` prints it.
+/// The committer of the swap's commit — the patch carries its own author.
 const COMMITTED_BY: &str = "servyi-runtime";
+/// The author the test's patches carry: the model that made them.
+const PATCH_AUTHOR: &str = "the model";
 
-/// The last commit of the agent's repository: its author and its
-/// message.
-fn last_commit(dir: &Path) -> (String, String) {
+/// The last commit of the agent's repository: its author, its
+/// committer, and its subject.
+fn last_commit(dir: &Path) -> (String, String, String) {
     let agent = dir.join(RUNTIME_DIR);
-    let author = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&agent)
-        .args(["log", "-1", "--format=%an"])
-        .output()
-        .expect("git runs");
-    let message = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&agent)
-        .args(["log", "-1", "--format=%s"])
-        .output()
-        .expect("git runs");
-    (
-        String::from_utf8_lossy(&author.stdout).trim().to_string(),
-        String::from_utf8_lossy(&message.stdout).trim().to_string(),
-    )
+    let read = |flag: &str| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&agent)
+            .args(["log", "-1", &format!("--format={flag}")])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    (read("%an"), read("%cn"), read("%s"))
 }
 
 /// The waiting code, for threads that share one engine: `ask` goes once
@@ -759,12 +767,12 @@ fn a_thread_that_asks_for_a_recompile_runs_the_new_code() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     let thread = thread();
 
     let result = runner(
         dir.path(),
-        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
     )
     .run(&thread, STARTS_ASKING)
     .expect("the thread finishes");
@@ -772,54 +780,21 @@ fn a_thread_that_asks_for_a_recompile_runs_the_new_code() {
     // the swap happened at the boundary after the transition that asked:
     // the next lookup found the new code's `wait` (I9)
     assert_eq!(json_of(&result)["which"], json!("asked and done"));
-    // and the swap was committed, as servyi-runtime, under the patch's name
+    // and the patch was applied as its own commit: its author, its
+    // subject, committed by servyi-runtime — the optional message
+    // argument is gone, for the patch carries the message
     assert_eq!(
         last_commit(dir.path()),
         (
+            PATCH_AUTHOR.to_string(),
             COMMITTED_BY.to_string(),
-            "recompile: change.patch".to_string()
+            "the model's new code".to_string()
         )
     );
     // the applied code is what runs: a fresh drive reads it from the file
     let code = std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE))
         .expect("the code is there");
     assert_eq!(code, CHANGED);
-}
-
-#[test]
-fn a_thread_that_asks_with_a_message_commits_it() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    with_code(dir.path(), "
-var TRANSITIONS = {
-  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },
-  swap: function (s) { recompile('change.patch', 'chosen by the model'); return { which: 'asked and done' }; },
-  go: function (s) { return { which: 'the old code' }; }
-};
-");
-    commit_code(dir.path());
-    let patch = patch_from(
-        dir.path(),
-        "
-var NEW_THING = 'the new code';
-var TRANSITIONS = {
-  go: function (s) { return { which: NEW_THING }; }
-};
-",
-    );
-    let thread = thread();
-
-    let result = runner(
-        dir.path(),
-        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
-    )
-    .run(&thread, STARTS_ASKING)
-    .expect("the thread finishes");
-
-    assert_eq!(json_of(&result)["which"], json!("asked and done"));
-    assert_eq!(
-        last_commit(dir.path()),
-        (COMMITTED_BY.to_string(), "chosen by the model".to_string())
-    );
 }
 
 #[test]
@@ -831,13 +806,14 @@ fn a_code_that_does_not_compile_is_reported_and_the_old_one_runs() {
     let patch = patch_from(
         dir.path(),
         "var TRANSITIONS = { use: function (s) { return `a template literal`; } };",
+        "the model's broken code",
     );
     let thread = thread();
     let id = thread.to_string();
 
     let result = runner(
         dir.path(),
-        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
     )
     .run(&thread, STARTS_ASKING)
     .expect("the thread finishes on the old code");
@@ -862,7 +838,7 @@ fn a_patch_that_does_not_apply_is_shared_and_rejected() {
     commit_code(dir.path());
     // the patch is made against the committed code — and then the code
     // moves on, so the patch no longer applies: the version check
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     std::fs::write(
         dir.path().join(RUNTIME_DIR).join(CODE),
         format!("// moved on\n{WAITING}"),
@@ -873,7 +849,7 @@ fn a_patch_that_does_not_apply_is_shared_and_rejected() {
 
     let result = runner(
         dir.path(),
-        Arc::new(Rewriter::one(dir.path(), "here it is", patch.to_string())),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
     )
     .run(&thread, STARTS_ASKING)
     .expect("the thread finishes on the moved-on code");
@@ -891,7 +867,7 @@ fn a_recompile_while_one_is_in_progress_is_rejected() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     let first = thread();
     let second = thread();
     let first_id = first.to_string();
@@ -938,7 +914,7 @@ fn two_threads_loop_until_the_recompile_changes_the_code_for_both() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     let first = thread();
     let second = thread();
     let llm = Arc::new(Rewriter::shared(
@@ -976,7 +952,7 @@ fn three_threads_loop_until_the_recompile_changes_the_code_for_all() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     let first = thread();
     let second = thread();
     let third = thread();
@@ -1011,7 +987,7 @@ fn the_drive_that_asked_finishes_after_the_swap_it_asked_for() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     let asker = thread();
     let waiter = thread();
     let llm = Arc::new(Rewriter::shared(
@@ -1051,7 +1027,7 @@ fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     with_code(dir.path(), WAITING);
     commit_code(dir.path());
     // the patch exists, so what the test removes is a real one
-    let patch = patch_from(dir.path(), CHANGED);
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
     std::fs::write(dir.path().join(RUNTIME_DIR).join(PATCH_NAME), &patch)
         .expect("the patch is written");
     let thread = thread();
