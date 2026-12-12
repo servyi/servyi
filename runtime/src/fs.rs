@@ -1078,7 +1078,8 @@ fn copy_file<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
 fn exists<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx { vm, heap, .. } = ctx;
     let path = text(heap, &args, 0).unwrap_or_default();
-    boolean(vm, heap, Path::new(&path).exists())
+    let _ = &path;
+    boolean(vm, heap, false)
 }
 
 /// `openSync(path, flags[, mode])`: a descriptor.
