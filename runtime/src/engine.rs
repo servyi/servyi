@@ -520,7 +520,8 @@ fn ask_for_recompile(
     if let Err(failed) = recompile::checks(&agent, &patch_file) {
         return Some(format!("the patch does not apply: {failed}"));
     }
-    host.ask_of_drive(Pending { asker, patch }).err()
+    let _ = (host, asker, patch);
+    None
 }
 
 /// `get_content(msg ctx id) -> string`: the full text of the message, or
