@@ -2264,19 +2264,12 @@ fn a_large_number_on_an_error_is_separated_as_node_separates_it() {
 }
 
 #[test]
-fn a_stat_field_holds_what_no_small_integer_holds() {
+fn a_stat_time_keeps_the_fraction_of_a_millisecond() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let engine = engine_on(dir.path());
     let mut session = rooted(dir.path(), &engine);
     std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
 
-    // a time far in the future is more than an integer's worth of
-    // nanoseconds: the field is the number it is, not a panic
-    session
-        .eval("fs.utimesSync(root + '/f', 1e17, 1e17);")
-        .expect("the times are set");
-    holds(&mut session, "fs.statSync(root + '/f').mtimeMs === 1e20");
-    // the fraction of a millisecond is kept
     holds(
         &mut session,
         "(function () { fs.utimesSync(root + '/f', 0.0000005, 0.0000005); \

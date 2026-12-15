@@ -389,6 +389,9 @@ said('utimesSync(t, 1e17, 1)', () => fs.utimesSync(t, 1e17, 1));
 said('utimesSync(t, 253402300800, 1)', () => fs.utimesSync(t, 253402300800, 1));
 fs.writeFileSync(t, 'hello');
 said('utimesSync(t, new Date(NaN), 1)', () => fs.utimesSync(t, new Date(NaN), 1));
+// a time far beyond what a filesystem keeps: what it answers is compared, never expected
+fact('utimesSync(t, 1e17, 1e17), then mtimeMs', () => { fs.utimesSync(t, 1e17, 1e17); return fs.statSync(t).mtimeMs; });
+fs.writeFileSync(t, 'hello');
 var when = new Date(NaN);
 said('utimesSync(t, a date out of range (1e17 ms), 1)', () => fs.utimesSync(t, new Date(1e17), 1));
 fact('utimesSync(t, -1, -1) sets now', () => { var before = Date.now(); fs.utimesSync(t, -1, -1); var after = Date.now(); var at = fs.statSync(t).mtimeMs; return at >= before - 1000 && at <= after + 1000; });

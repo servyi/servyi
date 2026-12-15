@@ -404,3 +404,64 @@ const NS_PER_MS: f64 = 1e6;
 pub(super) fn milliseconds(seconds: i64, nanoseconds: i64) -> f64 {
     seconds as f64 * MS_PER_SECOND + nanoseconds as f64 / NS_PER_MS
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::context::ContextStore;
+    use crate::context_id::ContextId;
+    use crate::engine::{Engine, Session};
+
+    /// A number no small integer of the engine holds: the engine's are
+    /// 63 bits wide.
+    const BEYOND_A_SMALL_INTEGER: f64 = 1e20;
+    const HUGE_PROPERTY: &str = "huge";
+    /// What an engine is started on: the agent's directory and its code.
+    const AGENT_DIRECTORY: &str = "agent";
+    const CODE_FILE: &str = "code.ts";
+    const BLANK_AGENT_CODE: &str = "var TRANSITIONS = {};";
+
+    #[test]
+    fn a_number_field_holds_more_than_a_small_integer() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let agent = dir.path().join(AGENT_DIRECTORY);
+        std::fs::create_dir_all(&agent).expect("the agent directory");
+        std::fs::write(agent.join(CODE_FILE), BLANK_AGENT_CODE).expect("the code");
+        let store = Arc::new(ContextStore::open(dir.path()).expect("the store opens"));
+        let engine = Engine::new(store).expect("the engine starts");
+        let mut session = engine
+            .attach(ContextId::root().new_child())
+            .expect("the thread joins");
+        let Session { thread } = &mut session;
+        let (vm, heap, state) = thread.split();
+        let read = state.handle_scope(|scope| {
+            let object = plain_object(vm, heap, &scope);
+            set_number(
+                vm,
+                heap,
+                &scope,
+                object,
+                HUGE_PROPERTY,
+                BEYOND_A_SMALL_INTEGER,
+            );
+            let property = name_handle(vm, heap, &scope, HUGE_PROPERTY);
+            // rooted at once, as the runtime's own reads do
+            let found = scope.handle(
+                Object::get_property(
+                    vm,
+                    heap,
+                    state,
+                    object.erase(),
+                    object.erase(),
+                    property.erase(),
+                    false,
+                )
+                .expect("the property is read"),
+            );
+            found.as_tagged(heap).as_number(heap)
+        });
+        assert_eq!(read, Some(BEYOND_A_SMALL_INTEGER));
+    }
+}
