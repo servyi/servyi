@@ -11,8 +11,8 @@ use vm::{Args, CallInfo, HostCtx, Tagged, Value};
 
 use crate::engine::Host;
 
-use super::args::{content, encode, encoding_name, number};
-use super::errors::{id_error, not_a_number, throw};
+use super::args::{content, descriptor, encode, encoding_name, ids, len, mode, number, times};
+use super::errors::throw;
 use super::objects::stats_object;
 use super::*;
 
@@ -22,9 +22,9 @@ pub(super) fn close<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let fd = match number(heap, &args, 0) {
-        Some(fd) => fd,
-        None => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let taken = host
         .fds
@@ -37,15 +37,20 @@ pub(super) fn close<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     }
 }
 
-/// `fchmodSync(fd, mode)`.
+/// `fchmodSync(fd, mode)`: the mode is checked before the descriptor
+/// is, as Node checks it.
 pub(super) fn fchmod<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let (fd, mode) = match (number(heap, &args, 0), number(heap, &args, SECOND_ARGUMENT)) {
-        (Some(fd), Some(mode)) => (fd, mode),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let mode = match mode(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(mode) => mode,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let result = host
         .fds
@@ -53,7 +58,7 @@ pub(super) fn fchmod<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .with(fd, SYS_FCHMOD, |open| {
             let mut permissions = open.file.metadata()?.permissions();
-            permissions.set_mode(mode as u32);
+            permissions.set_mode(mode);
             open.file.set_permissions(permissions)
         });
     match result {
@@ -62,26 +67,21 @@ pub(super) fn fchmod<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     }
 }
 
-/// `fchownSync(fd, uid, gid)`.
+/// `fchownSync(fd, uid, gid)`: the ids are checked before the
+/// descriptor is, as Node checks them.
 pub(super) fn fchown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let (fd, uid, gid) = match (
-        number(heap, &args, 0),
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
-    ) {
-        (Some(fd), Some(uid), Some(gid)) => (fd, uid, gid),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let (uid, gid) = match ids(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(ids) => ids,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    if let Some(error) = id_error(ARGUMENT_UID, uid) {
-        return throw(vm, heap, state, error);
-    }
-    if let Some(error) = id_error(ARGUMENT_GID, gid) {
-        return throw(vm, heap, state, error);
-    }
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     let raw = host
         .fds
         .lock()
@@ -126,9 +126,9 @@ pub(super) fn fstat<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let fd = match number(heap, &args, 0) {
-        Some(fd) => fd,
-        None => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let metadata = host
         .fds
@@ -141,7 +141,8 @@ pub(super) fn fstat<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     }
 }
 
-/// `ftruncateSync(fd, len)`.
+/// `ftruncateSync(fd, len)`: the length is checked before the
+/// descriptor is — nothing named is zero, and a negative one.
 pub(super) fn ftruncate<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -151,9 +152,13 @@ pub(super) fn ftruncate<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let (fd, len) = match (number(heap, &args, 0), number(heap, &args, SECOND_ARGUMENT)) {
-        (Some(fd), Some(len)) => (fd, len),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let len = match len(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(len) => len,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let result = host
         .fds
@@ -166,26 +171,33 @@ pub(super) fn ftruncate<'a>(
     }
 }
 
-/// `futimesSync(fd, atime, mtime)`.
+/// `futimesSync(fd, atime, mtime)`: the times are checked before the
+/// descriptor is, and are named `atime` and `mtime` in an error.
 pub(super) fn futimes<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let (fd, atime, mtime) = match (
-        number(heap, &args, 0),
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
+    let times = match times(
+        vm,
+        heap,
+        state,
+        &args,
+        SECOND_ARGUMENT,
+        [ARGUMENT_ATIME, ARGUMENT_MTIME],
     ) {
-        (Some(fd), Some(atime), Some(mtime)) => (fd, atime, mtime),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+        Ok(times) => times,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    let times = [seconds(atime), seconds(mtime)];
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     let result = host
         .fds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .with(fd, SYS_FUTIMES, |open| {
+        .with(fd, SYS_FUTIME, |open| {
             let raw = open.file.as_raw_fd();
             let times_ptr = times.as_ptr();
             // SAFETY: `raw` is the descriptor the table lent, and
@@ -209,9 +221,9 @@ pub(super) fn write<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let fd = match number(heap, &args, 0) {
-        Some(fd) => fd,
-        None => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let content = match content(vm, heap, state, &args, SECOND_ARGUMENT) {
         Ok(content) => content,
@@ -219,12 +231,12 @@ pub(super) fn write<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     };
     // the encoding of a string is the fourth argument, after the position
     let bytes = match encoding_name(vm, heap, state, &args, FOURTH_ARGUMENT)
-        .and_then(|encoding| encode(content, encoding))
+        .and_then(|encoding| encode(&content, &encoding))
     {
         Ok(bytes) => bytes,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let position = number(heap, &args, THIRD_ARGUMENT);
+    let position = number(heap, state, &args, THIRD_ARGUMENT);
     let written = host
         .fds
         .lock()
@@ -262,11 +274,15 @@ pub(super) fn read_fd<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let (fd, len) = match (number(heap, &args, 0), number(heap, &args, SECOND_ARGUMENT)) {
-        (Some(fd), Some(len)) => (fd, len),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    let position = number(heap, &args, THIRD_ARGUMENT);
+    let len = match len(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(len) => len,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let position = number(heap, state, &args, THIRD_ARGUMENT);
     let read = host
         .fds
         .lock()
@@ -321,9 +337,9 @@ pub(super) fn descriptor_sync<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let fd = match number(heap, &args, 0) {
-        Some(fd) => fd,
-        None => return throw(vm, heap, state, not_a_number(ARGUMENT_FD)),
+    let fd = match descriptor(vm, heap, state, &args, FIRST_ARGUMENT) {
+        Ok(fd) => fd,
+        Err(error) => return throw(vm, heap, state, error),
     };
     let result = host
         .fds

@@ -17,8 +17,9 @@ use super::*;
 ///
 /// Built in two steps: [`FsError::new`] sets the two fields every error
 /// has, and the methods after it each set one more, called on demand.
-/// The fields are private, so that is the only way in: an error without
-/// a path has none, not an empty one.
+/// The fields are private, so a path or a second path is set only by
+/// the makers in this file: an error without one has none, not an empty
+/// one.
 pub(super) struct FsError {
     code: &'static str,
     message: String,
@@ -44,7 +45,7 @@ impl FsError {
     }
 
     /// The kernel's `errno`, numbered as libuv numbers it: negated.
-    fn errno(mut self, errno: i32) -> Self {
+    pub(super) fn errno(mut self, errno: i32) -> Self {
         self.errno = Some(-i64::from(errno));
         self
     }
@@ -52,12 +53,6 @@ impl FsError {
     /// The call that failed.
     pub(super) fn syscall(mut self, syscall: &'static str) -> Self {
         self.syscall = Some(syscall);
-        self
-    }
-
-    /// A path the error names. An empty path is a path.
-    pub(super) fn path(mut self, path: &str) -> Self {
-        self.path = Some(path.to_string());
         self
     }
 }
@@ -199,31 +194,293 @@ pub(super) fn flags_out_of_range(received: &str) -> FsError {
     )
 }
 
+/// An argument of a kind Node does not take, as Node reports it —
+/// `The "path" argument must be of type string or an instance of Buffer
+/// or URL. Received type number (42)`. `received` is what Node names
+/// the value it got (`values::received`).
+pub(super) fn not_a(what: &str, expected: &str, received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!("The {what:?} argument must be of type {expected}. Received {received}"),
+    )
+}
+
 /// The data argument was neither a string nor an array of numbers.
-pub(super) fn not_data() -> FsError {
+pub(super) fn not_a_data() -> FsError {
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!("The {ARGUMENT_DATA:?} argument must be of type string or an array of numbers"),
+    )
+}
+
+/// An options argument that is neither a string nor an object, as Node
+/// reports it.
+pub(super) fn not_options(received: &str) -> FsError {
     FsError::new(
         INVALID_ARG_CODE,
         format!(
-            "The {:?} argument must be of type string or an array of numbers",
-            ARGUMENT_DATA
+            "The {:?} argument must be one of type string or object. Received {received}",
+            ARGUMENT_OPTIONS
         ),
     )
 }
 
-/// A path argument that is not a string, as Node reports it.
-pub(super) fn not_a_path(what: &str) -> FsError {
+/// An options property that must be a boolean and is not, as Node
+/// reports it — `The "options.recursive" property must be of type
+/// boolean. Received type number (0)`.
+pub(super) fn option_not_boolean(what: &str, received: &str) -> FsError {
     FsError::new(
         INVALID_ARG_CODE,
-        format!("The {what:?} argument must be of type string"),
+        format!("The \"options.{what}\" property must be of type boolean. Received {received}"),
     )
 }
 
-/// A numeric argument that is not a number, as Node reports it.
-pub(super) fn not_a_number(what: &str) -> FsError {
+/// A number that is not whole — a fraction, `NaN`, infinity — as Node
+/// reports it.
+pub(super) fn not_whole(what: &str, received: &str) -> FsError {
+    FsError::new(
+        OUT_OF_RANGE_CODE,
+        format!(
+            "The value of \"{what}\" is out of range. It must be an integer. Received {received}"
+        ),
+    )
+}
+
+/// A number outside a range, as Node reports it.
+pub(super) fn out_of_range(what: &str, range: &str, received: &str) -> FsError {
+    FsError::new(
+        OUT_OF_RANGE_CODE,
+        format!("The value of \"{what}\" is out of range. It must be {range}. Received {received}"),
+    )
+}
+
+/// A mode that is no number and no octal string, as Node reports one.
+pub(super) fn not_a_mode(received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!(
+            "The argument 'mode' must be a 32-bit unsigned integer or an octal string. \
+             Received {received}"
+        ),
+    )
+}
+
+/// A mode that is neither a number nor a string, spoken of as the
+/// options' property — `The "options.mode" property must be of type
+/// number. Received type boolean (true)`.
+pub(super) fn option_mode_not_a_number(received: &str) -> FsError {
+    option_not_a(MODE_OPTION, NUMBER_TYPE, received)
+}
+
+/// The same, for the `mode` property of an options object.
+pub(super) fn not_an_option_mode(received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!(
+            "The property 'options.mode' must be a 32-bit unsigned integer or an octal string. \
+             Received {received}"
+        ),
+    )
+}
+
+/// A time that is neither a date nor seconds, as Node reports it. The
+/// calls name the argument `time`, `atime` or `mtime`.
+pub(super) fn not_a_time(what: &str, received: &str) -> FsError {
     FsError::new(
         INVALID_ARG_CODE,
-        format!("The {what:?} argument must be of type number"),
+        format!(
+            "The {what:?} argument must be an instance of Date or an Time in seconds. \
+             Received {received}"
+        ),
     )
+}
+
+/// An options argument that is no object at all, as the removers and
+/// `cpSync` report it — they take an object and nothing else.
+pub(super) fn not_an_object(received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!(
+            "The {:?} argument must be of type object. Received {received}",
+            ARGUMENT_OPTIONS
+        ),
+    )
+}
+
+/// An options property that must be of a type and is not, as Node
+/// reports it — `The "options.retryDelay" property must be of type
+/// number. Received type string ('x')`.
+pub(super) fn option_not_a(what: &str, expected: &str, received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!("The \"options.{what}\" property must be of type {expected}. Received {received}"),
+    )
+}
+
+/// The code of an encoding Node will not decode into.
+const UNKNOWN_ENCODING_CODE: &str = "ERR_UNKNOWN_ENCODING";
+/// The one encoding that names no text.
+const BYTES_ENCODING: &str = "buffer";
+
+/// The `buffer` encoding, where text is wanted of it, as Node reports
+/// it.
+pub(super) fn unknown_bytes_encoding() -> FsError {
+    FsError::new(
+        UNKNOWN_ENCODING_CODE,
+        format!("Unknown encoding: {BYTES_ENCODING}"),
+    )
+}
+
+/// What the binding says of a `mode` it cannot take.
+const MODE_OUT_OF_RANGE: &str = "mode is out of range";
+
+/// The `mode` of `accessSync` and `copyFileSync`: the binding narrows
+/// it itself and reports what it cannot take in its own words — a
+/// number beyond a C int's width has no range named.
+pub(super) fn binding_mode_out_of_range(narrow: bool) -> FsError {
+    FsError::new(
+        OUT_OF_RANGE_CODE,
+        if narrow {
+            format!("{MODE_OUT_OF_RANGE}: {BINDING_MODE_RANGE_WORDS}")
+        } else {
+            MODE_OUT_OF_RANGE.to_string()
+        },
+    )
+}
+
+/// The code of two options Node refuses together.
+const INCOMPATIBLE_OPTION_PAIR_CODE: &str = "ERR_INCOMPATIBLE_OPTION_PAIR";
+
+/// What a filter must be, as Node's message says.
+const FUNCTION_TYPE: &str = "function";
+
+/// An `options.filter` that is no function, as Node reports it.
+pub(super) fn filter_not_a_function(received: &str) -> FsError {
+    option_not_a(FILTER_OPTION, FUNCTION_TYPE, received)
+}
+
+/// Two options Node refuses together, as it reports them.
+pub(super) fn incompatible_options(one: &str, other: &str) -> FsError {
+    FsError::new(
+        INCOMPATIBLE_OPTION_PAIR_CODE,
+        format!("Option \"{one}\" cannot be used in combination with option \"{other}\""),
+    )
+}
+
+/// A link's `type` that is none of the four Node takes, as it reports it.
+pub(super) fn not_a_link_type(received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!(
+            "The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. \
+             Received {received}"
+        ),
+    )
+}
+
+/// A length beyond what JavaScript counts exactly, as Node reports it.
+pub(super) fn len_beyond_safe(received: &str) -> FsError {
+    out_of_range(ARGUMENT_LEN, SAFE_RANGE_WORDS, received)
+}
+
+/// A `cpSync` of a directory without `recursive`: Node's own error,
+/// which carries neither an errno nor a syscall.
+pub(super) fn directory_without_recursive(source: &str) -> FsError {
+    FsError::new(
+        DIRECTORY_IS_A_DIRECTORY_CODE,
+        format!("Recursive option not enabled, cannot copy a directory: {source}{PATH_SEPARATOR}"),
+    )
+}
+
+/// The code of the copy's refusals, and of the one that is a system
+/// error's shape.
+const COPY_EXISTS_CODE: &str = "ERR_FS_CP_EEXIST";
+const COPY_REFUSED_CODE: &str = "ERR_FS_CP_EINVAL";
+const COPY_FILE_ONTO_DIRECTORY_CODE: &str = "ERR_FS_CP_NON_DIR_TO_DIR";
+const COPY_DIRECTORY_ONTO_FILE_CODE: &str = "ERR_FS_CP_DIR_TO_NON_DIR";
+const COPY_LINK_ONTO_OWN_SUBTREE_CODE: &str = "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY";
+const COPY_PIPE_CODE: &str = "ERR_FS_CP_FIFO_PIPE";
+
+/// A `cpSync` onto something that is there, with `force` off and
+/// `errorOnExist` on: Node's own error, shaped as a system error's —
+/// `errno: 17`, un-negated, `syscall: 'cp'`, the destination as the
+/// path.
+pub(super) fn copy_target_exists(dest: &str) -> FsError {
+    let mut error = FsError::new(
+        COPY_EXISTS_CODE,
+        format!("Target already exists: cp returned EEXIST ({dest} already exists) {dest}"),
+    );
+    error.errno = Some(i64::from(libc::EEXIST));
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
+}
+
+/// A file onto a directory: refused, whatever `force` says.
+pub(super) fn cannot_overwrite_directory(dest: &str, src: &str) -> FsError {
+    FsError::new(
+        COPY_FILE_ONTO_DIRECTORY_CODE,
+        format!("Cannot overwrite directory {dest} with non-directory {src}"),
+    )
+}
+
+/// A directory onto what is no directory: refused, whatever `force`
+/// says.
+pub(super) fn cannot_overwrite_file(dest: &str, src: &str) -> FsError {
+    FsError::new(
+        COPY_DIRECTORY_ONTO_FILE_CODE,
+        format!("Cannot overwrite non-directory {dest} with directory {src}"),
+    )
+}
+
+/// A path onto itself.
+pub(super) fn copy_same(path: &str) -> FsError {
+    FsError::new(
+        COPY_REFUSED_CODE,
+        format!("src and dest cannot be the same {path}"),
+    )
+}
+
+/// A directory into its own subtree.
+pub(super) fn copy_into_itself(src: &str, dest: &str) -> FsError {
+    FsError::new(
+        COPY_REFUSED_CODE,
+        format!("Cannot copy {src}{PATH_SEPARATOR} to a subdirectory of self {dest}"),
+    )
+}
+
+/// A link to a directory onto a link into that directory.
+pub(super) fn copy_link_into_itself(src: &str, dest: &str) -> FsError {
+    FsError::new(
+        COPY_REFUSED_CODE,
+        format!("cannot copy {src} to a subdirectory of self {dest}"),
+    )
+}
+
+/// A link onto one that leads into the source's own subtree.
+pub(super) fn copy_over_link_into_itself(dest: &str, src: &str) -> FsError {
+    FsError::new(
+        COPY_LINK_ONTO_OWN_SUBTREE_CODE,
+        format!("cannot overwrite {dest} with {src}"),
+    )
+}
+
+/// A pipe or a socket: not copied.
+pub(super) fn cannot_copy_pipe(dest: &str) -> FsError {
+    FsError::new(COPY_PIPE_CODE, format!("Cannot copy a FIFO pipe: {dest}"))
+}
+
+/// An `rmSync` of a directory without `recursive`: Node's own error,
+/// the one error that carries its errno as it is, un-negated.
+pub(super) fn directory_refused_by_rm(path: &str) -> FsError {
+    let mut error = FsError::new(
+        DIRECTORY_IS_A_DIRECTORY_CODE,
+        format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
+    );
+    error.errno = Some(i64::from(libc::EISDIR));
+    error.syscall = Some(SYS_RM);
+    error.path = Some(path.to_string());
+    error
 }
 
 /// A path with a null byte in it, as Node reports one: no syscall was
@@ -248,23 +505,6 @@ pub(super) fn invalid_encoding(received: &str) -> FsError {
     )
 }
 
-/// Whether a `uid`/`gid` is out of the kernel's range; the error to
-/// throw when it is.
-pub(super) fn id_error(what: &str, value: i64) -> Option<FsError> {
-    (!(UNCHANGED_ID..=ID_LIMIT).contains(&value)).then(|| out_of_range_id(what, value))
-}
-
-/// A `uid` or `gid` out of the kernel's range, as Node reports one.
-pub(super) fn out_of_range_id(what: &str, value: i64) -> FsError {
-    FsError::new(
-        OUT_OF_RANGE_CODE,
-        format!(
-            "The value of \"{what}\" is out of range. \
-             It must be >= {UNCHANGED_ID} && <= {ID_LIMIT}. Received {value}"
-        ),
-    )
-}
-
 /// An I/O failure's errno, for the errors that build from one.
 pub(super) fn errno_of(e: &io::Error) -> i32 {
     nearest_errno(e)
@@ -283,7 +523,7 @@ pub(super) fn throw<'a>(
         let object = plain_object(vm, heap, &scope);
         set_string(vm, heap, &scope, object, CODE_PROPERTY, error.code);
         if let Some(errno) = error.errno {
-            set_number(vm, heap, &scope, object, ERRNO_PROPERTY, errno);
+            set_number(vm, heap, &scope, object, ERRNO_PROPERTY, errno as f64);
         }
         if let Some(syscall) = error.syscall {
             set_string(vm, heap, &scope, object, SYSCALL_PROPERTY, syscall);

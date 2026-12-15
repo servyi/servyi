@@ -6,23 +6,31 @@ use std::fs::{DirBuilder, Metadata, OpenOptions};
 use std::io;
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use vm::{Args, CallInfo, Heap, HostCtx, Tagged, ThreadState, Value, VM};
 
 use crate::engine::Host;
 
 use super::args::{
-    content, decode, dest_argument, encode, encoding_name, number, option_flag, option_number,
-    option_string, path_argument, text, Content,
+    argument, binding_mode, check_no_null, content, decode, dest_argument, encode, encoding_name,
+    file, flag, ids, kind_of, len, mode, mode_or, option_boolean, option_boolean_unless_null,
+    option_false, option_flush, option_mode, option_truthy, own_force, own_max_retries,
+    own_options, own_recursive, own_retry_delay, path, path_argument, text, times, Encoding,
+    Target, Text,
 };
+pub(super) use super::copy::cp;
 use super::errors::{
-    both_paths, errno_of, from_errno, from_errno_without_path, id_error, io_error, io_error_to,
-    last_errno, not_a_number, not_a_path, throw, FsError,
+    both_paths, directory_refused_by_rm, errno_of, from_errno, from_errno_without_path, io_error,
+    io_error_to, last_errno, not_a_link_type, out_of_range, throw, unknown_bytes_encoding, FsError,
 };
 use super::flags::{open_flags, open_options, parse_flags, OpenFlags};
-use super::objects::{dirent, mode_of, plain_object, set_number, stats_object};
-use super::tree::{copy_one, walk};
+use super::objects::{
+    bytes_array, dirent_named, intern_text, mode_of, plain_object, set_number, stats_object,
+    text_value,
+};
+use super::tree::walk;
+use super::values::{self, Kind};
 use super::*;
 
 /// The shared shape of a path call that answers `undefined` or
@@ -35,7 +43,7 @@ pub(super) fn effect_call<'a>(
     syscall: &'static str,
     work: impl FnOnce(&str) -> io::Result<()>,
 ) -> Tagged<'a, Value> {
-    match path_argument(heap, args) {
+    match path_argument(vm, heap, state, args) {
         Ok(path) => match work(&path) {
             Ok(()) => undefined(vm, heap),
             Err(e) => throw(vm, heap, state, io_error(e, syscall, &path)),
@@ -44,8 +52,10 @@ pub(super) fn effect_call<'a>(
     }
 }
 
-/// The shared shape of a stat call: read the path, take the metadata
-/// the call wants, answer the `Stats` of it.
+/// The shared shape of a stat call: `throwIfNoEntry` is read off
+/// whatever the options are and never checked — truthy, a missing path
+/// is the error; falsy, it is `undefined`. Then the path, the metadata
+/// the call wants, the `Stats` of it.
 pub(super) fn stats_call<'a>(
     vm: &VM,
     heap: &'a mut Heap,
@@ -54,31 +64,46 @@ pub(super) fn stats_call<'a>(
     syscall: &'static str,
     read: impl Fn(&Path) -> io::Result<Metadata>,
 ) -> Tagged<'a, Value> {
-    match path_argument(heap, args) {
-        Ok(path) => match read(Path::new(&path)) {
-            Ok(metadata) => stats_object(vm, heap, state, &metadata),
-            Err(e) => throw(vm, heap, state, io_error(e, syscall, &path)),
-        },
-        Err(error) => throw(vm, heap, state, error),
+    // only the boolean `false` spares a missing path the error: Node's
+    // binding tests for that value itself, and nothing else counts
+    let spared = option_false(
+        vm,
+        heap,
+        state,
+        args,
+        SECOND_ARGUMENT,
+        THROW_IF_NO_ENTRY_OPTION,
+    );
+    let path = match path_argument(vm, heap, state, args) {
+        Ok(path) => path,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    match read(Path::new(&path)) {
+        Ok(metadata) => stats_object(vm, heap, state, &metadata),
+        Err(e) if !spared => throw(vm, heap, state, io_error(e, syscall, &path)),
+        Err(_) => undefined(vm, heap),
     }
 }
+
 // Each one reads its arguments, does its file-system work, and answers
 // or throws.
 
 /// `accessSync(path[, mode])`: undefined, or an error if the mode is
-/// refused.
+/// refused — the binding's own words for it.
 pub(super) fn access<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let mode = number(heap, &args, SECOND_ARGUMENT).unwrap_or(0);
+    let ask = match binding_mode(heap, state, &args, SECOND_ARGUMENT) {
+        Ok(ask) => ask,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     let c = cstring(&path);
     let path_ptr = c.as_ptr();
-    let ask = mode as i32;
     // SAFETY: `path_ptr` is `c`'s own bytes, alive across the call; the
     // flags are constants.
     let ok = unsafe { libc::faccessat(libc::AT_FDCWD, path_ptr, ask, 0) } == 0;
@@ -90,21 +115,31 @@ pub(super) fn access<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     }
 }
 
-/// `chmodSync(path, mode)`.
+/// A path's mode, set as Node's `chmod` sets it.
+fn set_mode(path: &str, mode: u32) -> io::Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(mode);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// `chmodSync(path, mode)`: the path first, as Node reads it.
 pub(super) fn chmod<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let mode = match number(heap, &args, SECOND_ARGUMENT) {
-        Some(mode) => mode,
-        None => return throw(vm, heap, state, not_a_number(ARGUMENT_MODE)),
+    let path = match path_argument(vm, heap, state, &args) {
+        Ok(path) => path,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    effect_call(vm, heap, state, &args, SYS_CHMOD, |path| {
-        let metadata = std::fs::metadata(path)?;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(mode as u32);
-        std::fs::set_permissions(path, permissions)
-    })
+    let mode = match mode(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(mode) => mode,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    match set_mode(&path, mode) {
+        Ok(()) => undefined(vm, heap),
+        Err(e) => throw(vm, heap, state, io_error(e, SYS_CHMOD, &path)),
+    }
 }
 
 /// `chownSync(path, uid, gid)`.
@@ -112,23 +147,15 @@ pub(super) fn chown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let (uid, gid) = match (
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
-    ) {
-        (Some(uid), Some(gid)) => (uid, gid),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_UID)),
+    let owners = ids(vm, heap, state, &args, SECOND_ARGUMENT);
+    let (uid, gid) = match owners {
+        Ok(ids) => ids,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    if let Some(error) = id_error(ARGUMENT_UID, uid) {
-        return throw(vm, heap, state, error);
-    }
-    if let Some(error) = id_error(ARGUMENT_GID, gid) {
-        return throw(vm, heap, state, error);
-    }
     let c = cstring(&path);
     let path_ptr = c.as_ptr();
     let owner = uid as u32;
@@ -146,7 +173,8 @@ pub(super) fn chown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
 }
 
 /// `copyFileSync(src, dest[, mode])`: `COPYFILE_EXCL` refuses to
-/// overwrite.
+/// overwrite. The paths are named as Node names them, and the mode is
+/// the binding's own.
 pub(super) fn copy_file<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -155,16 +183,19 @@ pub(super) fn copy_file<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let src = match path_argument(heap, &args) {
+    let src = match path(vm, heap, state, &args, FIRST_ARGUMENT, ARGUMENT_SRC) {
         Ok(src) => src,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let dest = match text(heap, &args, SECOND_ARGUMENT) {
-        Some(dest) => dest,
-        None => return throw(vm, heap, state, not_a_path(ARGUMENT_DEST)),
+    let dest = match dest_argument(vm, heap, state, &args, SECOND_ARGUMENT, ARGUMENT_DEST) {
+        Ok(dest) => dest,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    let mode = number(heap, &args, THIRD_ARGUMENT).unwrap_or(DEFAULT_COPY_MODE);
-    if mode & COPYFILE_EXCL != 0 && Path::new(&dest).exists() {
+    let mode = match binding_mode(heap, state, &args, THIRD_ARGUMENT) {
+        Ok(mode) => mode,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    if i64::from(mode) & COPYFILE_EXCL != 0 && Path::new(&dest).exists() {
         return throw(
             vm,
             heap,
@@ -180,28 +211,33 @@ pub(super) fn copy_file<'a>(
 
 /// `existsSync(path)`: a boolean, never an error.
 pub(super) fn exists<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx { vm, heap, .. } = ctx;
-    let path = text(heap, &args, 0).unwrap_or_default();
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    // a value that is no path names no file: false, as Node's answers
+    let path = text(heap, state, &args, FIRST_ARGUMENT).unwrap_or_default();
     boolean(vm, heap, Path::new(&path).exists())
 }
 
-/// `openSync(path, flags[, mode])`: a descriptor.
+/// `openSync(path, flags[, mode])`: a descriptor. The path first, then
+/// the flag, then the mode — Node's order.
 pub(super) fn open<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let host = ctx.runtime::<Host>();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let flags = match open_flags(vm, heap, &args, SECOND_ARGUMENT) {
+    let flags = match open_flags(vm, heap, state, &args, SECOND_ARGUMENT) {
         Ok(flags) => flags,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let mode = number(heap, &args, THIRD_ARGUMENT)
-        .map(|mode| mode as u32)
-        .unwrap_or(DEFAULT_FILE_MODE);
+    let mode = match mode_or(vm, heap, state, &args, THIRD_ARGUMENT, DEFAULT_FILE_MODE) {
+        Ok(mode) => mode,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     let file = match open_options(&flags, mode).open(&path) {
         Ok(file) => file,
         Err(e) => return throw(vm, heap, state, io_error(e, SYS_OPEN, &path)),
@@ -219,63 +255,105 @@ pub(super) fn open<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
 
 /// `readFileSync(path[, options])`: a string with an encoding, the
 /// bytes as an array of numbers without one; the options carry the
-/// encoding and the flag the file opens with.
+/// encoding and the flag the file opens with. The options are refused
+/// before the path, as Node reads them. A descriptor stands in the
+/// path's place: the file is read from where the descriptor sits to its
+/// end, and the descriptor is left there; its flag is not looked at —
+/// save on Node's own `utf8` path.
 pub(super) fn read_file<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
 ) -> Tagged<'a, Value> {
+    let host = ctx.runtime::<Host>();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
-        Ok(path) => path,
+    let encoding = match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(encoding) => encoding,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let flag = option_string(vm, heap, state, &args, SECOND_ARGUMENT, FLAG_OPTION);
-    // a flag that is not one of Node's spellings is refused before
-    // anything is opened
-    let flag = match flag.as_deref() {
-        Some(flag) => match parse_flags(flag) {
-            Ok(flag) => Some(flag),
+    let target = match file(vm, heap, state, &args, ARGUMENT_PATH) {
+        Ok(target) => target,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    // Node reads `utf8` by a path of its own, where the flag is looked
+    // at even through a descriptor; through every other encoding the
+    // descriptor is taken as it is
+    let utf8 = encoding.is_utf8();
+    let flag = match (&target, utf8) {
+        (Target::Path(_), _) | (Target::Descriptor(_), true) => {
+            match flag(vm, heap, state, &args, SECOND_ARGUMENT, false) {
+                Ok(flag) => flag,
+                Err(error) => return throw(vm, heap, state, error),
+            }
+        }
+        (Target::Descriptor(_), false) => None,
+    };
+    let bytes = match &target {
+        Target::Path(path) => match read_by_flag(path, flag) {
+            Ok(bytes) => bytes,
+            // reading a directory is the read's own error; the open's is
+            // the ENOENT an absent path answers. Node leaves the path off
+            // this one: no path was opened into
+            Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
+                return throw(
+                    vm,
+                    heap,
+                    state,
+                    from_errno_without_path(errno_of(&e), SYS_READ),
+                )
+            }
+            Err(e) => return throw(vm, heap, state, io_error(e, SYS_OPEN, path)),
+        },
+        Target::Descriptor(fd) => match read_descriptor(host, *fd, utf8) {
+            Ok(bytes) => bytes,
             Err(error) => return throw(vm, heap, state, error),
         },
-        None => None,
     };
-    let bytes = match read_by_flag(&path, flag) {
-        Ok(bytes) => bytes,
-        // reading a directory is the read's own error; the open's is
-        // the ENOENT an absent path answers. Node leaves the path off
-        // this one: no path was opened into
-        Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
-            return throw(
-                vm,
-                heap,
-                state,
-                from_errno_without_path(errno_of(&e), SYS_READ),
-            )
+    // the answer: the bytes, their text in the encoding — or, for
+    // `buffer`, what Node refuses to make a text of
+    match &encoding {
+        Encoding::None | Encoding::Unspecified => bytes_array(heap, state, &bytes),
+        // Node refuses `buffer` only when there is something to decode
+        Encoding::Bytes if bytes.is_empty() => {
+            state.handle_scope(|scope| intern_text(vm, heap, &scope, &Text::Latin1(Vec::new())))
         }
-        Err(e) => return throw(vm, heap, state, io_error(e, SYS_OPEN, &path)),
-    };
-    match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
-        Ok(None) => state.handle_scope(|scope| {
-            let values: Vec<Tagged<'static, Value>> = bytes
-                .iter()
-                .map(|byte| Smi::new(i64::from(*byte)).into_tagged())
-                .collect();
-            let staged = scope.stage(&values);
-            let array = heap.new_array(&scope, staged);
-            array.erase()
-        }),
-        Ok(Some(name)) => match decode(&bytes, &name) {
-            Ok(text) => state.handle_scope(|scope| {
-                let interned = vm.interner().intern_str(heap, &scope, &text);
-                interned.as_tagged(heap).erase()
-            }),
+        Encoding::Bytes => throw(vm, heap, state, unknown_bytes_encoding()),
+        Encoding::Text(name) => match decode(&bytes, name) {
+            Ok(text) => state.handle_scope(|scope| intern_text(vm, heap, &scope, &text)),
             Err(error) => throw(vm, heap, state, error),
         },
-        Err(error) => throw(vm, heap, state, error),
     }
+}
+
+/// A whole file through a descriptor: from where it sits to its end,
+/// where it leaves it. Node sizes its read with an `fstat` first, and
+/// names that call when the number is no open file's — and refuses a
+/// negative one before it; on its `utf8` path it reads straight away,
+/// and a negative number reaches the kernel.
+fn read_descriptor(host: &Host, fd: i64, utf8: bool) -> Result<Vec<u8>, FsError> {
+    if !utf8 && !DESCRIPTOR_RANGE.contains(&fd) {
+        return Err(out_of_range(
+            ARGUMENT_FD,
+            DESCRIPTOR_RANGE_WORDS,
+            &values::number_text(fd as f64, false),
+        ));
+    }
+    let mut table = host
+        .fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !utf8 {
+        table.with(fd, SYS_FSTAT, |open| {
+            open.file.metadata().map(|_metadata| ())
+        })?;
+    }
+    let mut bytes = Vec::new();
+    table.with(fd, SYS_READ, |open| {
+        open.file.read_to_end(&mut bytes).map(|_read| ())
+    })?;
+    Ok(bytes)
 }
 
 /// Read a whole file, through the flag the caller named (Node's
@@ -293,16 +371,16 @@ fn read_by_flag(path: &str, flag: Option<OpenFlags>) -> io::Result<Vec<u8>> {
 }
 
 /// `renameSync(oldPath, newPath)`: both paths ride the error, as
-/// Node's do.
+/// Node's do, and are named as it names them.
 pub(super) fn rename<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let old_path = match path_argument(heap, &args) {
+    let old_path = match path(vm, heap, state, &args, FIRST_ARGUMENT, ARGUMENT_OLDPATH) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let new_path = match dest_argument(heap, &args, SECOND_ARGUMENT, ARGUMENT_NEWPATH) {
+    let new_path = match dest_argument(vm, heap, state, &args, SECOND_ARGUMENT, ARGUMENT_NEWPATH) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
@@ -317,23 +395,28 @@ pub(super) fn rename<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     }
 }
 
-/// `truncateSync(path, len)`.
+/// `truncateSync(path, len)`: Node opens the file before it looks at
+/// the length, and a negative length is zero.
 pub(super) fn truncate<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let len = number(heap, &args, SECOND_ARGUMENT).unwrap_or(NO_SIZE);
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) => return throw(vm, heap, state, io_error(e, SYS_OPEN, &path)),
+    };
+    let len = match len(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(len) => len,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     // Node: the open's failure names the open, the set's the truncate
-    match OpenOptions::new().write(true).open(&path) {
-        Ok(file) => match file.set_len(len as u64) {
-            Ok(()) => undefined(vm, heap),
-            Err(e) => throw(vm, heap, state, io_error(e, SYS_TRUNCATE, &path)),
-        },
-        Err(e) => throw(vm, heap, state, io_error(e, SYS_OPEN, &path)),
+    match file.set_len(len as u64) {
+        Ok(()) => undefined(vm, heap),
+        Err(e) => throw(vm, heap, state, io_error(e, SYS_TRUNCATE, &path)),
     }
 }
 
@@ -347,156 +430,283 @@ pub(super) fn unlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     })
 }
 
-/// `utimesSync(path, atime, mtime)`: whole seconds.
+/// `utimesSync(path, atime, mtime)`: the times the call names, each
+/// read as Node reads a time.
 pub(super) fn utimes<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let (atime, mtime) = match (
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
+    let times = match times(
+        vm,
+        heap,
+        state,
+        &args,
+        SECOND_ARGUMENT,
+        [ARGUMENT_TIME; TIMES_OF_A_CALL],
     ) {
-        (Some(atime), Some(mtime)) => (atime, mtime),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_ATIME)),
+        Ok(times) => times,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    let c = cstring(&path);
-    let times = [seconds(atime), seconds(mtime)];
-    let path_ptr = c.as_ptr();
-    let times_ptr = times.as_ptr();
-    // SAFETY: `path_ptr` and `times_ptr` are `c`'s and `times`' own
-    // bytes, both alive across the call; the flags are constants.
-    let set = unsafe { libc::utimensat(libc::AT_FDCWD, path_ptr, times_ptr, 0) };
+    set_times(vm, heap, state, &path, times, TIMES_OF_THE_PATH, SYS_UTIME)
+}
+
+/// `utimensat` without a flag: the times of what the path names.
+const TIMES_OF_THE_PATH: libc::c_int = 0;
+
+/// A path's times, set as the kernel sets them; a failure names the
+/// call `syscall` and the path.
+fn set_times<'a>(
+    vm: &VM,
+    heap: &'a mut Heap,
+    state: &ThreadState,
+    path: &str,
+    times: [libc::timespec; TIMES_OF_A_CALL],
+    flags: libc::c_int,
+    syscall: &'static str,
+) -> Tagged<'a, Value> {
+    let set = {
+        let c = cstring(path);
+        let path_ptr = c.as_ptr();
+        let times_ptr = times.as_ptr();
+        // SAFETY: `path_ptr` is `c`'s and `times_ptr` is `times`' own
+        // bytes, both alive across the call; the flags are constants.
+        unsafe { libc::utimensat(libc::AT_FDCWD, path_ptr, times_ptr, flags) }
+    };
     if set == 0 {
         undefined(vm, heap)
     } else {
         let errno = last_errno();
-        throw(vm, heap, state, from_errno(errno, SYS_UTIMES, &path))
+        throw(vm, heap, state, from_errno(errno, syscall, path))
     }
 }
 
-/// `writeFileSync(path, data[, options])`: the options carry the flag
-/// the file opens with (Node's default `w`) and the mode a create
-/// makes it with.
+/// `writeFileSync(path, data[, options])`: the options carry the
+/// encoding, `flush`, the flag the file opens with (Node's default
+/// `w`) and the mode a create makes it with. A descriptor stands in the
+/// path's place: the bytes go where it sits, and it is left after them.
 pub(super) fn write_file<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
 ) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let content = match content(vm, heap, state, &args, SECOND_ARGUMENT) {
-        Ok(content) => content,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    let bytes = match write_bytes(vm, heap, state, &args, content) {
-        Ok(bytes) => bytes,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    let opened = match write_opened(vm, heap, state, &args, WRITE_FLAG) {
-        Ok(opened) => opened,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    effect_call(vm, heap, state, &args, SYS_OPEN, |path| {
-        let mut opened = opened.open(path)?;
-        io::Write::write_all(&mut opened, &bytes)
-    })
+    write_whole(ctx, args, WRITE_FLAG, false)
 }
 
-/// `appendFileSync(path, data[, options])`: the options carry the flag
-/// (Node's default `a`) and the mode a create makes the file with.
+/// `appendFileSync(path, data[, options])`: the same, with Node's
+/// default `a` — which a descriptor gets whatever flag the options
+/// name.
 pub(super) fn append_file<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
 ) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let content = match content(vm, heap, state, &args, SECOND_ARGUMENT) {
-        Ok(content) => content,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    let bytes = match write_bytes(vm, heap, state, &args, content) {
-        Ok(bytes) => bytes,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    let opened = match write_opened(vm, heap, state, &args, APPEND_FLAG) {
-        Ok(opened) => opened,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    effect_call(vm, heap, state, &args, SYS_OPEN, |path| {
-        let mut opened = opened.open(path)?;
-        io::Write::write_all(&mut opened, &bytes)
-    })
+    write_whole(ctx, args, APPEND_FLAG, true)
 }
+
+/// The least number a descriptor has: below it is none.
+const NO_DESCRIPTOR: i64 = 0;
 
 /// The flags of a write: the caller's, or the default the call names.
 const WRITE_FLAG: &str = "w";
 const APPEND_FLAG: &str = "a";
 
-/// The bytes a write call sends: the content in the encoding its third
-/// argument names — a string is the encoding, as Node reads it, and an
-/// object's `encoding` is it.
-fn write_bytes(
-    vm: &VM,
-    heap: &mut Heap,
-    state: &ThreadState,
-    args: &Args,
-    content: Content,
-) -> Result<Vec<u8>, FsError> {
-    let encoding = encoding_name(vm, heap, state, args, THIRD_ARGUMENT)?;
-    encode(content, encoding)
-}
-
-/// How a write call opens its file: the flag its third argument's
-/// object names, or the call's own default; and the mode a create makes
-/// the file with.
-fn write_opened(
-    vm: &VM,
-    heap: &mut Heap,
-    state: &ThreadState,
-    args: &Args,
+/// The two whole-file writes, in Node's order. The options' kind and
+/// their encoding are refused first, then `flush`; then the data, and
+/// the bytes it makes — which is where `buffer` is refused; then the
+/// path, the flag and the mode, none of which a descriptor is asked
+/// for. A string with no encoding named — whose default is `utf8` — or
+/// in `utf8` or `utf-8`, the spelling exactly, Node writes by a path of
+/// its own: there a negative descriptor reaches the kernel, and the
+/// flag and the mode are looked at through a descriptor too, checked
+/// and left alone — the flag never for an append, whose flag is forced.
+fn write_whole<'a>(
+    ctx: HostCtx<'a>,
+    args: Args,
     default: &'static str,
-) -> Result<OpenOptions, FsError> {
-    let flag = option_string(vm, heap, state, args, THIRD_ARGUMENT, FLAG_OPTION);
-    let mode = option_number(vm, heap, state, args, THIRD_ARGUMENT, MODE_OPTION)
-        .map(|mode| mode as u32)
-        .unwrap_or(DEFAULT_FILE_MODE);
-    write_options(flag.as_deref(), default, mode)
+    append: bool,
+) -> Tagged<'a, Value> {
+    let host = ctx.runtime::<Host>();
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let encoding = match encoding_name(vm, heap, state, &args, THIRD_ARGUMENT) {
+        Ok(encoding) => encoding,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let flush = match option_flush(vm, heap, state, &args, THIRD_ARGUMENT) {
+        Ok(flush) => flush,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let own_utf8 = matches!(encoding, Encoding::Unspecified) || encoding.is_utf8();
+    let own_utf8 = own_utf8 && kind_of(heap, state, &args, SECOND_ARGUMENT) == Some(Kind::String);
+    let content = match content(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(content) => content,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let bytes = match encode(&content, &encoding) {
+        Ok(bytes) => bytes,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let target = match file(vm, heap, state, &args, ARGUMENT_PATH) {
+        Ok(target) => target,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let written = match &target {
+        Target::Descriptor(fd) => {
+            // on Node's own `utf8` path the flag and the mode are looked
+            // at, and left alone — the flag never for an append, whose
+            // flag is forced
+            if own_utf8 {
+                if !append {
+                    if let Err(error) = flag(vm, heap, state, &args, THIRD_ARGUMENT, true) {
+                        return throw(vm, heap, state, error);
+                    }
+                }
+                if let Err(error) = option_mode(
+                    vm,
+                    heap,
+                    state,
+                    &args,
+                    THIRD_ARGUMENT,
+                    false,
+                    DEFAULT_FILE_MODE,
+                ) {
+                    return throw(vm, heap, state, error);
+                }
+            }
+            // an empty write touches nothing, as Node's loop never starts
+            if bytes.is_empty() && !flush {
+                return undefined(vm, heap);
+            }
+            // off Node's own path the number is checked before the kernel
+            // sees it; on it, a negative one reaches the kernel
+            if !own_utf8 && *fd < NO_DESCRIPTOR {
+                return throw(
+                    vm,
+                    heap,
+                    state,
+                    out_of_range(
+                        ARGUMENT_FD,
+                        DESCRIPTOR_RANGE_WORDS,
+                        &values::number_text(*fd as f64, true),
+                    ),
+                );
+            }
+            host.fds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .with(*fd, SYS_WRITE, |open| {
+                    io::Write::write_all(&mut open.file, &bytes)?;
+                    if flush {
+                        open.file.sync_all()?;
+                    }
+                    Ok(())
+                })
+        }
+        Target::Path(path) => {
+            // anything falsy is the call's own flag (`options.flag || 'w'`)
+            let named = match flag(vm, heap, state, &args, THIRD_ARGUMENT, true) {
+                Ok(named) => named,
+                Err(error) => return throw(vm, heap, state, error),
+            };
+            let mode = match option_mode(
+                vm,
+                heap,
+                state,
+                &args,
+                THIRD_ARGUMENT,
+                false,
+                DEFAULT_FILE_MODE,
+            ) {
+                Ok(mode) => mode,
+                Err(error) => return throw(vm, heap, state, error),
+            };
+            let opened = match named {
+                Some(flag) => flag,
+                None => match parse_flags(default) {
+                    Ok(flag) => flag,
+                    Err(error) => return throw(vm, heap, state, error),
+                },
+            };
+            open_options(&opened, mode)
+                .open(path)
+                .and_then(|mut opened| {
+                    io::Write::write_all(&mut opened, &bytes)?;
+                    if flush {
+                        opened.sync_all()?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| io_error(e, SYS_OPEN, path))
+        }
+    };
+    match written {
+        Ok(()) => undefined(vm, heap),
+        Err(error) => throw(vm, heap, state, error),
+    }
 }
 
-/// The `OpenOptions` of a write call: the flag the script named, or
-/// the default. A flag that is not one of Node's spellings is refused.
-fn write_options(flag: Option<&str>, default: &str, mode: u32) -> Result<OpenOptions, FsError> {
-    Ok(open_options(&parse_flags(flag.unwrap_or(default))?, mode))
-}
-
-/// `mkdirSync(path[, options])`: `recursive` makes every level and
-/// answers the first level it created (undefined when every level was
-/// already there); without it an existing directory is `EEXIST`.
+/// `mkdirSync(path[, options])`: the options are the mode itself — a
+/// number or a text of octal digits — or an object naming `recursive`
+/// and `mode`; Node checks them before the path, `recursive` first.
+/// `recursive` makes every level and answers the first level it
+/// created (undefined when every level was already there); without it
+/// an existing directory is `EEXIST`.
 pub(super) fn mkdir<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    // what reads as an object has its properties read; `false` is no options
+    let reads_as_object = argument(
+        heap,
+        state,
+        &args,
+        SECOND_ARGUMENT,
+        |heap, _scope, rooted| rooted.as_tagged(heap).is_truthy(heap),
+    )
+    .unwrap_or(false);
+    let (mode, recursive) = match kind_of(heap, state, &args, SECOND_ARGUMENT) {
+        // the mode as the options themselves
+        Some(Kind::Number | Kind::String) => {
+            (mode(vm, heap, state, &args, SECOND_ARGUMENT), Ok(false))
+        }
+        _ if reads_as_object => (
+            option_mode(
+                vm,
+                heap,
+                state,
+                &args,
+                SECOND_ARGUMENT,
+                true,
+                DEFAULT_DIR_MODE,
+            ),
+            option_boolean(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION),
+        ),
+        _ => (Ok(DEFAULT_DIR_MODE), Ok(false)),
+    };
+    // Node reads `recursive` first, and its refusal is the one thrown
+    let recursive = match recursive {
+        Ok(recursive) => recursive,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let mode = match mode {
+        Ok(mode) => mode,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let recursive = option_flag(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION);
     if Path::new(&path).exists() {
         if recursive {
             return undefined(vm, heap);
         }
         return throw(vm, heap, state, from_errno(libc::EEXIST, SYS_MKDIR, &path));
     }
-    let mode = option_number(vm, heap, state, &args, SECOND_ARGUMENT, MODE_OPTION)
-        .map(|mode| mode as u32)
-        .unwrap_or(DEFAULT_DIR_MODE);
     // Node: with `recursive`, the answer is the first level the call
     // created — undefined when every level was already there
     let first_made = recursive.then(|| first_missing_level(Path::new(&path)));
@@ -528,13 +738,18 @@ pub(super) fn first_missing_level(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// `mkdtempSync(prefix)`: the directory's name, made from the prefix
-/// with six `X`s at the end.
+/// `mkdtempSync(prefix[, options])`: the directory's name, made from
+/// the prefix with six `X`s at the end, in the encoding the options
+/// name.
 pub(super) fn mkdtemp<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let prefix = match path_argument(heap, &args) {
+    let encoding = match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(encoding) => encoding,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let prefix = match path(vm, heap, state, &args, FIRST_ARGUMENT, ARGUMENT_PREFIX) {
         Ok(prefix) => prefix,
         Err(error) => return throw(vm, heap, state, error),
     };
@@ -550,23 +765,37 @@ pub(super) fn mkdtemp<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         return throw(vm, heap, state, from_errno(errno, SYS_MKDTEMP, &prefix));
     }
     let name = String::from_utf8_lossy(&c).into_owned();
-    state.handle_scope(|scope| {
-        let interned = vm.interner().intern_str(heap, &scope, &name);
-        interned.as_tagged(heap).erase()
-    })
+    state.handle_scope(
+        |scope| match text_value(vm, heap, state, &scope, &name, &encoding) {
+            Ok(named) => named.as_tagged(heap).erase(),
+            Err(error) => throw(vm, heap, state, error),
+        },
+    )
 }
 
 /// `readdirSync(path[, options])`: the names; with `withFileTypes`,
-/// `Dirent`s; with `recursive`, the paths below, joined by `/`.
+/// `Dirent`s; with `recursive`, the paths below, joined by `/`. The
+/// options are checked before the path, as Node checks them; `recursive`
+/// is checked only where the options name it with something but null.
 pub(super) fn readdir<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let encoding = match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(encoding) => encoding,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let recursive =
+        match option_boolean_unless_null(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION)
+        {
+            Ok(recursive) => recursive,
+            Err(error) => return throw(vm, heap, state, error),
+        };
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let with_types = option_flag(
+    let with_types = option_truthy(
         vm,
         heap,
         state,
@@ -574,7 +803,6 @@ pub(super) fn readdir<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         SECOND_ARGUMENT,
         WITH_FILE_TYPES_OPTION,
     );
-    let recursive = option_flag(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION);
     match std::fs::metadata(&path) {
         // a file under a directory's call: Node answers ENOTDIR
         Ok(metadata) if !metadata.is_dir() => {
@@ -607,149 +835,168 @@ pub(super) fn readdir<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    state.handle_scope(|scope| {
-        let handles: Vec<Handle<'_, Value>> = entries
-            .iter()
-            .map(|(name, parent, joined, mode)| {
-                if with_types {
-                    let one = dirent(vm, heap, &scope, name, parent, *mode);
-                    scope.handle(one.as_tagged(heap).erase())
-                } else {
-                    // the plain recursive read lists the joined paths;
-                    // the plain read, the names
-                    let listed = if recursive { joined } else { name };
-                    let interned = vm.interner().intern_str(heap, &scope, listed);
-                    scope.handle(interned.as_tagged(heap).erase())
-                }
-            })
-            .collect();
+    let listed = state.handle_scope(|scope| {
+        let mut handles = Vec::with_capacity(entries.len());
+        for (name, parent, joined, mode) in &entries {
+            // the plain recursive read lists the joined paths; a Dirent is
+            // named by its own name — in the encoding, if one was named
+            let one = if with_types {
+                let named = text_value(vm, heap, state, &scope, name, &encoding)?;
+                let one = dirent_named(vm, heap, &scope, named, parent, *mode);
+                one.erase()
+            } else {
+                let shown = if recursive { joined } else { name };
+                text_value(vm, heap, state, &scope, shown, &encoding)?
+            };
+            handles.push(one);
+        }
         let staged = scope.stage_handles(&handles);
         let array = heap.new_array(&scope, staged);
-        array.erase()
-    })
+        Ok::<_, FsError>(array.erase())
+    });
+    match listed {
+        Ok(listed) => listed,
+        Err(error) => throw(vm, heap, state, error),
+    }
 }
 
-/// `rmdirSync(path)`: an empty directory.
+/// `rmdirSync(path[, options])`: an empty directory. With `recursive` —
+/// deprecated, and still what it does — a tree, by `rmSync`'s own
+/// rules, which refuse a file: the path is looked up first, and the
+/// miss is that lookup's own error. The path is read before the
+/// options are.
 pub(super) fn rmdir<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    effect_call(vm, heap, state, &args, SYS_RMDIR, |path| {
-        std::fs::remove_dir(path)
-    })
+    let path = match path_argument(vm, heap, state, &args) {
+        Ok(path) => path,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    // `options?.recursive`, truthily read, decides which call it is
+    let recursive = option_truthy(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION);
+    if let Err(error) = remover_options(vm, heap, state, &args) {
+        return throw(vm, heap, state, error);
+    }
+    let removed = if recursive {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                std::fs::remove_dir_all(&path).map_err(|e| (e, SYS_RMDIR))
+            }
+            // what is no directory goes to the rmdir
+            Ok(_) => std::fs::remove_dir(&path).map_err(|e| (e, SYS_RMDIR)),
+            // with `force` off the lookup is not spared a missing path
+            Err(e) => Err((e, SYS_LSTAT)),
+        }
+    } else {
+        std::fs::remove_dir(&path).map_err(|e| (e, SYS_RMDIR))
+    };
+    match removed {
+        Ok(()) => undefined(vm, heap),
+        Err((e, syscall)) => throw(vm, heap, state, io_error(e, syscall, &path)),
+    }
+}
+
+/// The options of the two removers, checked as Node checks them: an
+/// object or nothing, whose own `recursive`, `retryDelay` and
+/// `maxRetries` are each what they must be.
+fn remover_options(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    args: &Args,
+) -> Result<(), FsError> {
+    let _ = own_options(vm, heap, state, args, SECOND_ARGUMENT)?;
+    let _ = own_recursive(vm, heap, state, args, SECOND_ARGUMENT)?;
+    let _ = own_retry_delay(vm, heap, state, args, SECOND_ARGUMENT)?;
+    let _ = own_max_retries(vm, heap, state, args, SECOND_ARGUMENT)?;
+    Ok(())
 }
 
 /// `rmSync(path[, options])`: `force` ignores a missing path,
-/// `recursive` removes a tree.
+/// `recursive` removes a tree. Node checks the options before the
+/// path, and looks the path up with `lstat` — unless `force` with
+/// `recursive` spares it the look. A directory without `recursive` is
+/// its own refusal, `ERR_FS_EISDIR`, which carries its errno as it is.
 pub(super) fn rm<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    if let Err(error) = remover_options(vm, heap, state, &args) {
+        return throw(vm, heap, state, error);
+    }
+    let force = match own_force(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(force) => force,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let recursive = match own_recursive(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(recursive) => recursive,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let force = option_flag(vm, heap, state, &args, SECOND_ARGUMENT, FORCE_OPTION);
-    let recursive = option_flag(vm, heap, state, &args, SECOND_ARGUMENT, RECURSIVE_OPTION);
-    // `Ok(false)` is the refusal a full directory without `recursive`
-    // answers
+    if !(force && recursive) {
+        match std::fs::symlink_metadata(&path) {
+            // a directory without `recursive`: the refusal
+            Ok(metadata) if metadata.is_dir() && !recursive => {
+                return throw(vm, heap, state, directory_refused_by_rm(&path))
+            }
+            Ok(_) => {}
+            // a miss is the lookup's own error, which `force` forgives
+            Err(e) if !force => return throw(vm, heap, state, io_error(e, SYS_LSTAT, &path)),
+            Err(_) => {}
+        }
+    }
+    // a tree is removed as one, a file or a link unlinks — the remover
+    // looks once more, as Node's does after its own check
     let removed = if recursive {
-        std::fs::remove_dir_all(&path).map(|_removed| true)
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        }
     } else {
-        remove_one(Path::new(&path))
+        remove_one(&path)
     };
     match removed {
-        Ok(true) => undefined(vm, heap),
-        Ok(false) => throw(vm, heap, state, full_directory_refused(&path)),
+        Ok(()) => undefined(vm, heap),
         Err(e) if force && e.kind() == io::ErrorKind::NotFound => undefined(vm, heap),
         Err(e) => throw(vm, heap, state, io_error(e, SYS_RM, &path)),
     }
 }
 
-/// An `rmSync` of a full directory without `recursive`, Node's own
-/// error (Node gives it an errno of its own numbering; ours carries
-/// none, as with `cpSync`'s refusal).
-fn full_directory_refused(path: &str) -> FsError {
-    FsError::new(
-        DIRECTORY_IS_A_DIRECTORY_CODE,
-        format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
-    )
-    .syscall(SYS_RM)
-    .path(path)
-}
-
 /// Remove one path as `rmSync` does without `recursive`: a file
-/// unlinks, an empty directory rmdirs, a full directory is refused
-/// with Node's own `ERR_FS_EISDIR` — Node's own line (an earlier
-/// round had `ENOTEMPTY` here, which is `rmdirSync`'s refusal, not
-/// `rm`'s; measured straight). `Ok(false)` is the refusal.
-pub(super) fn remove_one(path: &Path) -> Result<bool, io::Error> {
-    if let Err(e) = std::fs::remove_file(path) {
-        if e.raw_os_error() != Some(libc::EISDIR) {
-            return Err(e);
-        }
-        let full = std::fs::read_dir(path)?.next().is_some();
-        if full {
-            return Ok(false);
-        }
-        std::fs::remove_dir(path)?;
-    }
-    Ok(true)
-}
-
-/// `cpSync(src, dest[, options])`: a file, or a tree with `recursive`.
-pub(super) fn cp<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let src = match path_argument(heap, &args) {
-        Ok(src) => src,
-        Err(error) => return throw(vm, heap, state, error),
-    };
-    let dest = match text(heap, &args, SECOND_ARGUMENT) {
-        Some(dest) => dest,
-        None => return throw(vm, heap, state, not_a_path(ARGUMENT_DEST)),
-    };
-    let recursive = option_flag(vm, heap, state, &args, THIRD_ARGUMENT, RECURSIVE_OPTION);
-    let src_path = PathBuf::from(&src);
-    // a directory without `recursive` is Node's own refusal, with
-    // Node's own code for it
-    let copied = if src_path.is_dir() && !recursive {
-        Err(directory_without_recursive(&src))
-    } else {
-        copy_one(&src_path, Path::new(&dest), recursive)
-            .map_err(|e| io_error_to(e, SYS_CP, &src, &dest))
-    };
-    match copied {
-        Ok(()) => undefined(vm, heap),
-        Err(error) => throw(vm, heap, state, error),
+/// unlinks, a link unlinks, an empty directory rmdirs — the refusal of
+/// a full one came before, from the lookup.
+fn remove_one(path: &str) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.raw_os_error() == Some(libc::EISDIR) => std::fs::remove_dir(path),
+        otherwise => otherwise,
     }
 }
 
-/// A `cpSync` of a directory without `recursive`, Node's own error.
-fn directory_without_recursive(path: &str) -> FsError {
-    FsError::new(
-        DIRECTORY_IS_A_DIRECTORY_CODE,
-        format!(
-            "Path is a directory: cp returned EISDIR ({path} is a directory (not copied)) {path}"
-        ),
-    )
-    .syscall(SYS_CP)
-    .path(path)
-}
-
-/// `linkSync(existing, newpath)`: a hard link.
+/// `linkSync(existingPath, newPath)`: a hard link, its paths named as
+/// Node names them.
 pub(super) fn link<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let existing = match path_argument(heap, &args) {
+    let existing = match path(
+        vm,
+        heap,
+        state,
+        &args,
+        FIRST_ARGUMENT,
+        ARGUMENT_EXISTING_PATH,
+    ) {
         Ok(existing) => existing,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let newpath = match text(heap, &args, SECOND_ARGUMENT) {
-        Some(newpath) => newpath,
-        None => return throw(vm, heap, state, not_a_path(ARGUMENT_NEWPATH)),
+    let newpath = match dest_argument(vm, heap, state, &args, SECOND_ARGUMENT, ARGUMENT_NEWPATH) {
+        Ok(newpath) => newpath,
+        Err(error) => return throw(vm, heap, state, error),
     };
     match std::fs::hard_link(&existing, &newpath) {
         Ok(()) => undefined(vm, heap),
@@ -767,23 +1014,15 @@ pub(super) fn lchown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let (uid, gid) = match (
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
-    ) {
-        (Some(uid), Some(gid)) => (uid, gid),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_UID)),
+    let owners = ids(vm, heap, state, &args, SECOND_ARGUMENT);
+    let (uid, gid) = match owners {
+        Ok(ids) => ids,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    if let Some(error) = id_error(ARGUMENT_UID, uid) {
-        return throw(vm, heap, state, error);
-    }
-    if let Some(error) = id_error(ARGUMENT_GID, gid) {
-        return throw(vm, heap, state, error);
-    }
     let c = cstring(&path);
     let path_ptr = c.as_ptr();
     let owner = uid as u32;
@@ -805,45 +1044,43 @@ pub(super) fn lutimes<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let (atime, mtime) = match (
-        number(heap, &args, SECOND_ARGUMENT),
-        number(heap, &args, THIRD_ARGUMENT),
+    let times = match times(
+        vm,
+        heap,
+        state,
+        &args,
+        SECOND_ARGUMENT,
+        [ARGUMENT_TIME; TIMES_OF_A_CALL],
     ) {
-        (Some(atime), Some(mtime)) => (atime, mtime),
-        _ => return throw(vm, heap, state, not_a_number(ARGUMENT_ATIME)),
+        Ok(times) => times,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    let c = cstring(&path);
-    let times = [seconds(atime), seconds(mtime)];
-    let path_ptr = c.as_ptr();
-    let times_ptr = times.as_ptr();
-    // SAFETY: `path_ptr` and `times_ptr` are `c`'s and `times`' own
-    // bytes, both alive across the call; the flags are constants.
-    let set = unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            path_ptr,
-            times_ptr,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if set == 0 {
-        undefined(vm, heap)
-    } else {
-        let errno = last_errno();
-        throw(vm, heap, state, from_errno(errno, SYS_LUTIMES, &path))
-    }
+    set_times(
+        vm,
+        heap,
+        state,
+        &path,
+        times,
+        libc::AT_SYMLINK_NOFOLLOW,
+        SYS_LUTIME,
+    )
 }
 
-/// `readlinkSync(path)`: where the link points.
+/// `readlinkSync(path[, options])`: where the link points, in the
+/// encoding the options name.
 pub(super) fn readlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let encoding = match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(encoding) => encoding,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
@@ -851,53 +1088,190 @@ pub(super) fn readlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
         Ok(target) => {
             let target = target.to_string_lossy().into_owned();
             state.handle_scope(|scope| {
-                let interned = vm.interner().intern_str(heap, &scope, &target);
-                interned.as_tagged(heap).erase()
+                match text_value(vm, heap, state, &scope, &target, &encoding) {
+                    Ok(named) => named.as_tagged(heap).erase(),
+                    Err(error) => throw(vm, heap, state, error),
+                }
             })
         }
         Err(e) => throw(vm, heap, state, io_error(e, SYS_READLINK, &path)),
     }
 }
 
-/// `realpathSync(path)`: the absolute path with every link resolved.
+/// `realpathSync(path[, options])`: the absolute path with every link
+/// resolved. The options are checked first; whatever the path is, Node
+/// reads it as text.
 pub(super) fn realpath<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
-        Ok(path) => path,
+    let encoding = match encoding_name(vm, heap, state, &args, SECOND_ARGUMENT) {
+        Ok(encoding) => encoding,
         Err(error) => return throw(vm, heap, state, error),
     };
-    match std::fs::canonicalize(&path) {
+    // `p += ''`: anything is read as text
+    let named = match kind_of(heap, state, &args, FIRST_ARGUMENT) {
+        Some(Kind::String) => Some(text(heap, state, &args, FIRST_ARGUMENT)),
+        _ => argument(heap, state, &args, FIRST_ARGUMENT, |heap, scope, rooted| {
+            let text = scope.handle(values::to_text(vm, heap, state, scope, rooted)?);
+            values::string(heap, text.as_tagged(heap))
+        }),
+    }
+    .flatten()
+    .unwrap_or_default();
+    if let Err(error) = check_no_null(&named, ARGUMENT_PATH) {
+        return throw(vm, heap, state, error);
+    }
+    match real_path(&named) {
         Ok(real) => {
             let real = real.to_string_lossy().into_owned();
             state.handle_scope(|scope| {
-                let interned = vm.interner().intern_str(heap, &scope, &real);
-                interned.as_tagged(heap).erase()
+                match text_value(vm, heap, state, &scope, &real, &encoding) {
+                    Ok(named) => named.as_tagged(heap).erase(),
+                    Err(error) => throw(vm, heap, state, error),
+                }
             })
         }
         // Node resolves a real path by walking lstats; the failure the
-        // script sees is that walk's own
-        Err(e) => throw(vm, heap, state, io_error(e, SYS_LSTAT, &path)),
+        // script sees is that walk's own, naming the part it stopped at
+        Err((e, syscall, stopped)) => throw(vm, heap, state, io_error(e, syscall, &stopped)),
     }
 }
 
-/// `symlinkSync(target, path)`.
+/// A failure of the real-path walk: the error, the call that failed,
+/// and the path it was working on.
+type Stopped = (io::Error, &'static str, String);
+
+/// A real path as Node walks it (`realpathSync`): the text resolved
+/// against the working directory and tidied — `..` folded before
+/// anything is read — then component by component; a link is followed
+/// once to see where it leads, read, its target resolved from where the
+/// link sits, and the rest of the path joined onto it and tidied again.
+/// A component that is not there is the failure, as the `lstat` of it;
+/// a link that leads nowhere fails as the following of it.
+fn real_path(named: &str) -> Result<PathBuf, Stopped> {
+    let mut pending = resolve_path(Path::new(named));
+    let mut known: Vec<PathBuf> = Vec::new();
+    'walk: loop {
+        let parts: Vec<Component<'_>> = pending.components().collect();
+        let mut base = PathBuf::from(ROOT_DIRECTORY);
+        for (place, component) in parts.iter().enumerate() {
+            match component {
+                Component::Normal(part) => base.push(part),
+                // tidied already; the root is where `base` began
+                Component::RootDir
+                | Component::Prefix(_)
+                | Component::CurDir
+                | Component::ParentDir => continue,
+            }
+            let text = base.to_string_lossy().into_owned();
+            if known.contains(&base) {
+                continue;
+            }
+            let metadata =
+                std::fs::symlink_metadata(&base).map_err(|e| (e, SYS_LSTAT, text.clone()))?;
+            if !metadata.file_type().is_symlink() {
+                known.push(base.clone());
+                continue;
+            }
+            // where the link leads; a ring of links is refused here, as
+            // the kernel refuses one
+            let _followed = std::fs::metadata(&base).map_err(|e| (e, SYS_STAT, text.clone()))?;
+            let target = std::fs::read_link(&base).map_err(|e| (e, SYS_READLINK, text))?;
+            let previous = base.parent().unwrap_or(Path::new(ROOT_DIRECTORY));
+            let mut rest = PathBuf::new();
+            for left in &parts[place + 1..] {
+                rest.push(left.as_os_str());
+            }
+            pending = resolve_path(&previous.join(target).join(rest));
+            continue 'walk;
+        }
+        return Ok(base);
+    }
+}
+
+const ROOT_DIRECTORY: &str = "/";
+
+/// A path made absolute against the working directory and tidied as
+/// Node's `path.resolve` tidies it: `.` dropped, `..` folded into what
+/// precedes it — before anything is read from the file system.
+pub(super) fn resolve_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::new())
+            .join(path)
+    };
+    let mut tidy = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => tidy.push(component.as_os_str()),
+            Component::CurDir => {}
+            // at the root a `..` stays there; with no root to stand on
+            // it is kept, as Node keeps it
+            Component::ParentDir => {
+                if !tidy.pop() {
+                    tidy.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => tidy.push(part),
+        }
+    }
+    tidy
+}
+
+/// The `type` of a link, as Node takes it: `dir`, `file`, `junction` —
+/// or nothing. Anything else is refused before either path is read.
+fn link_type(vm: &VM, heap: &mut Heap, state: &ThreadState, args: &Args) -> Result<(), FsError> {
+    match kind_of(heap, state, args, THIRD_ARGUMENT) {
+        None | Some(Kind::Undefined | Kind::Null) => Ok(()),
+        Some(Kind::String) => {
+            match argument(heap, state, args, THIRD_ARGUMENT, |heap, _scope, rooted| {
+                values::string(heap, rooted.as_tagged(heap))
+            })
+            .flatten()
+            .as_deref()
+            {
+                Some(LINK_TYPE_DIR | LINK_TYPE_FILE | LINK_TYPE_JUNCTION) => Ok(()),
+                Some(named) => Err(not_a_link_type(&values::quoted(named))),
+                None => Ok(()),
+            }
+        }
+        _ => Err(not_a_link_type(
+            &argument(heap, state, args, THIRD_ARGUMENT, |heap, _scope, rooted| {
+                values::shown(vm, heap, state, rooted)
+            })
+            .unwrap_or_default(),
+        )),
+    }
+}
+
+/// The types a link may be given; Linux takes them all the same.
+const LINK_TYPE_DIR: &str = "dir";
+const LINK_TYPE_FILE: &str = "file";
+const LINK_TYPE_JUNCTION: &str = "junction";
+
+/// `symlinkSync(target[, path[, type]])`: the type is checked first,
+/// and the paths are named as Node names them.
 pub(super) fn symlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let target = match path_argument(heap, &args) {
+    if let Err(error) = link_type(vm, heap, state, &args) {
+        return throw(vm, heap, state, error);
+    }
+    let target = match path(vm, heap, state, &args, FIRST_ARGUMENT, ARGUMENT_TARGET) {
         Ok(target) => target,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let path = match text(heap, &args, SECOND_ARGUMENT) {
-        Some(path) => path,
-        None => return throw(vm, heap, state, not_a_path(ARGUMENT_PATH)),
+    let link = match path(vm, heap, state, &args, SECOND_ARGUMENT, ARGUMENT_PATH) {
+        Ok(link) => link,
+        Err(error) => return throw(vm, heap, state, error),
     };
-    match std::os::unix::fs::symlink(&target, &path) {
+    match std::os::unix::fs::symlink(&target, &link) {
         Ok(()) => undefined(vm, heap),
-        Err(e) => throw(vm, heap, state, io_error_to(e, SYS_SYMLINK, &target, &path)),
+        Err(e) => throw(vm, heap, state, io_error_to(e, SYS_SYMLINK, &target, &link)),
     }
 }
 
@@ -926,7 +1300,7 @@ pub(super) fn statfs<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let path = match path_argument(heap, &args) {
+    let path = match path_argument(vm, heap, state, &args) {
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
@@ -947,27 +1321,27 @@ pub(super) fn statfs<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     let raw = unsafe { raw.assume_init() };
     state.handle_scope(|scope| {
         let object = plain_object(vm, heap, &scope);
-        set_number(vm, heap, &scope, object, TYPE_PROPERTY, raw.f_type);
-        set_number(vm, heap, &scope, object, BSIZE_PROPERTY, raw.f_bsize);
+        set_number(vm, heap, &scope, object, TYPE_PROPERTY, raw.f_type as f64);
+        set_number(vm, heap, &scope, object, BSIZE_PROPERTY, raw.f_bsize as f64);
         set_number(
             vm,
             heap,
             &scope,
             object,
             BLOCKS_PROPERTY,
-            raw.f_blocks as i64,
+            raw.f_blocks as f64,
         );
-        set_number(vm, heap, &scope, object, BFREE_PROPERTY, raw.f_bfree as i64);
+        set_number(vm, heap, &scope, object, BFREE_PROPERTY, raw.f_bfree as f64);
         set_number(
             vm,
             heap,
             &scope,
             object,
             BAVAIL_PROPERTY,
-            raw.f_bavail as i64,
+            raw.f_bavail as f64,
         );
-        set_number(vm, heap, &scope, object, FILES_PROPERTY, raw.f_files as i64);
-        set_number(vm, heap, &scope, object, FFREE_PROPERTY, raw.f_ffree as i64);
+        set_number(vm, heap, &scope, object, FILES_PROPERTY, raw.f_files as f64);
+        set_number(vm, heap, &scope, object, FFREE_PROPERTY, raw.f_ffree as f64);
         object.as_tagged(heap).erase()
     })
 }

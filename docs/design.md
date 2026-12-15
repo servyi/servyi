@@ -97,10 +97,15 @@ one of its variants there; see M11.
 | M20 | **Two threads adding properties to the shared global object at once race the engine's shape machinery.** The first two-thread test, run before the fix, panicked in the engine — `transition recorded above` — the hidden-class lookup of a property one thread was recording while another recorded its own. The runtime answers on its side: every script evaluation that adds properties to the global object — the code, the shim, a thread's report object, a repair's wrapper and the repair's own code — runs under one lock, waited for inside `enter_syscall` (I8; a thread waiting outside would hold the collection, M3). What the agent's own code adds to the global object while two threads run is the code's to answer; M19's warning stands. | the two-thread test's run before the lock (2026-12-09); the lock is in `runtime/src/task.rs` |
 | M21 | **The script reached the engine's tools.** In the runtime's engine, `typeof KetteTools` was `object`. `KetteTools.evalFile('./no-such-file.js')` threw `cannot read /workspace/servyi/runtime/./no-such-file.js: No such file or directory (os error 2)`: the read was attempted, against the working directory of the process. A text file at an absolute path: `evalFile expects a .ktt or .js file: …` — refused, after the read. A `.js` file at an absolute path outside the agent's directory: `unknown eval language 'js'` — read, and not run. So what reached the script was whether a file can be read, for any path the process can reach; the content did not come back, in any of the three runs. **The fix, measured:** after `delete globalThis.KetteTools`, `typeof KetteTools` is `undefined` for that thread and for one attached later; `eval('40 + 2')` is `42`, and `JSON.stringify` still answers. **Also measured there:** the script has `eval`, `Function`, `Proxy`, `Symbol`, `Date`, `console` and `print`; it has no `require`, `process`, `Buffer`, `Uint8Array`, `TextEncoder`, `Promise`, `setTimeout` or `Reflect`. | run by hand: a throwaway test in the runtime crate, removed after the run; since the fix, `runtime/tests/context_api.rs` |
 | M22 | **A recompile asked for is a patch, swapped at a boundary, and every drive goes on with the new code.** The script calls `recompile(patch)` with what `git format-patch` makes — a diff carrying its own commit message and author — named under the agent's tree. The patch's application is the version check: at the asking site, `git apply --check` — a patch that fails, because the code moved on from the base it was made against, shares git's message with the asking thread and is rejected, nothing taken. The first ask wins; a second, while one waits for its swap, is refused with the same report. The transition that asked runs to completion; every drive then stands at its boundary, outside the VM, inside `enter_syscall`, and the last to arrive swaps under the setup lock (M20): applies the patch as a commit — its own message, its own author, committed by `servyi-runtime` — compiles the patched code, and undoes the commit when it does not compile (the old code back, nothing committed), then runs the compiled program. Measured with one thread; with two and with three running at once, every Result coming from the new code; with the asking drive finishing its own Result before the swap is served; with a code that does not compile, an unappliable patch, a missing patch, an agent without a repository, and a second ask while one is in progress — each reported to the asking thread, the old code running on; with the commit carrying the patch's own author and subject, committed by `servyi-runtime`. | `runtime/tests/loop.rs` — the nine recompile tests |
-| M23 | **Node's `fs` answers what a real Node answers.** Every case of the comparison suite — scripts in the subset both engines share, run verbatim under Node 18 and under this engine — prints the same lines on both sides: the encodings over 213 files of bytes (2,343 answers), reads and writes, descriptors, links, directory shapes, and the fields of the error objects. | `runtime/tests/fs_conformance.rs`, over the cases in `runtime/tests/fs_conformance_cases/` |
+| M23 | **Node's `fs` answers what a real Node answers.** Every case of the comparison suite — scripts in the subset both engines share, run verbatim under node and under this engine (node 18.19.1 at first; node 24.22.3, the version CI runs, since 2026-12-15) — prints the same lines on both sides: twenty cases — the encodings over 213 files of bytes (2,343 answers), reads and writes, descriptors, links, directory shapes, the fields of the error objects, and, since 2026-12-15, every argument's check (M27–M29), the encodings by name, and `cpSync`'s options (M31). | `runtime/tests/fs_conformance.rs`, over the cases in `runtime/tests/fs_conformance_cases/` |
 | M24 | **A script's `true` is the engine's boolean object, not a small integer.** A host function reads a boolean argument by identity with the engine's known `true`; read as a number it is nothing. Every host function that takes a flag from the script reads it so. | `runtime/src/fs/args.rs` (`truthy`); the options tests of `runtime/tests/fs.rs` |
 | M25 | **What Node puts on an error, and what it leaves off.** A type error and a value error — `ERR_INVALID_ARG_TYPE`, `ERR_INVALID_ARG_VALUE`, `ERR_OUT_OF_RANGE` — carry `code` and `message` only: no `errno`, no `syscall`, no path. A bad descriptor's message names the syscall and no number: `EBADF: bad file descriptor, close`. A directory read: `EISDIR`, the syscall `read`, no path. **The empty path differs by version:** node 24.22.3 reports it — for `fs.readFileSync('')`, `ENOENT`, the syscall `open`, `path: ''`, and the message `ENOENT: no such file or directory, open ''` — and node 18.19.1 left it off the object and out of the message. This runtime answers as node 24 does: an empty string is the empty path, not the absence of one. | the comparison suite's `errors_shapes.js` (on CI, node 24; here, node 18); `runtime/tests/fs.rs` for the empty path |
 | M26 | **Node's flags, and its decoders on the way in** (node 18.19.1). It takes exactly `r`, `rs`, `sr`, `r+`, `rs+`, `sr+`, `w`, `wx`, `xw`, `w+`, `wx+`, `xw+`, `a`, `ax`, `xa`, `a+`, `ax+`, `xa+`, `as`, `sa`, `as+`, `sa+`, and answers every other string with `ERR_INVALID_ARG_VALUE` — `The argument 'flags' is invalid. Received 'zz'`. A number of bits must fit an int32 (`ERR_OUT_OF_RANGE`); null and undefined are `r`; a boolean or an object is refused. A string written with an encoding is encoded: `latin1`, `binary` and `ascii` keep each character's low byte; hex takes the leading run of digits and drops an odd last one; base64 skips what is not a digit of it, takes either alphabet, and stops at `=`. A string third argument is the encoding, never a flag; an explicitly passed `undefined` is nothing named. | the comparison suite's `flags.js` and `encodings_write.js` |
+| M27 | **Every argument is checked as node 24 checks it, and in its order.** Read off node 24.22.3's own `lib/fs.js` and `lib/internal/fs/` (`getOptions`, `parseFileMode`, `stringToFlags`, `toUnixTimestamp`, `validateRmOptionsSync`, `cp-sync.js`) and compared line for line: the options before the path for a read (`readFileSync({}, 42)` is the options' error), the path before the flag and the mode for an open, `truncateSync` opening the file before it looks at the length, `symlinkSync` checking its `type` before either path, `fchmodSync`/`fchownSync`/`futimesSync` their other arguments before the descriptor, `rmSync` its options before the path and `rmdirSync` the other way round. A mode is a number or a string of octal digits — `644`, never `0o644` — and nothing named is not a number where no default stands. A time is seconds, a `Date` or a numeric text; a negative number is now, a negative text the time it spells. A length is a safe integer. `realpathSync` reads whatever it is given as text. `rmSync`'s refusal of a directory carries `errno: 21`, un-negated. | the comparison suite's `arguments.js`, `arguments_order.js` |
+| M28 | **A number in a range message is separated only past an unsigned int's width.** The range errors node makes in its JavaScript put `_` between every third *character* of a number beyond 2^32 — `68_719_476_735`, `4_294_967_400`, `1e_+21`, `1_.5e_+21` — and never within one (`4294967296`); its type and value errors never do, and neither do the messages it builds in C++ — a descriptor's range (`closeSync(1e21)` → `Received 1e+21`), against a `uid`'s (`chownSync(f, 68719476735, 0)` → `Received 68_719_476_735`). An earlier rule of this runtime, "round multiples of 1000", was wrong; so was checking a range after narrowing the number to an integer, which showed the clamped value. | `arguments_order.js`; `runtime/tests/fs.rs` |
+| M29 | **A descriptor stands in a path's place** for `readFileSync`, `writeFileSync` and `appendFileSync`: an int32's integer names an open file, read or written where it sits and left after. A read names `fstat` for a number that is no file's and `read` with `utf8`; a negative one is out of range off that path and reaches the kernel on it. The flag and the mode are not looked at through a descriptor — save on Node's `utf8` path, which checks them and uses neither; a write with no encoding named is on it, for `utf8` is its default. **Two behaviours of node are not carried:** on a closed descriptor its `utf8` path answers `''` and leaves the number open again — and under some earlier state aborts the process on an assertion in `ReadFileUtf8` (seen twice, 2026-12-15) — and `openSync` aborts on a mode at or past 2^31. This runtime answers `EBADF` and takes the mode. | `descriptor_path.js`; `runtime/tests/fs.rs` |
+| M30 | **A `Stats` number is a double, made by the engine.** A small integer in the engine is 63 bits wide (`Smi::MAX`, `vm_core/src/value.rs`), and a time far in the future is more nanoseconds than that: `utimesSync(f, 1e17, 1e17)` then `statSync(f)` asserted in the engine before this — the field was a `Smi::new` of a cast that saturates. Every number field of a `Stats`, a `StatFs` and an error now goes through `Heap::new_number`, a small integer where it is one and a boxed float otherwise; the milliseconds keep the fraction node keeps, `sec * 1000 + nsec / 1e6`. | `runtime/tests/fs.rs`; the engine's `vm_core/src/value.rs`, `heap.rs` |
+| M31 | **`cpSync` takes all of node's options, as its `cp-sync.js` has them.** `force` is on unless turned off, so a destination that is there is overwritten; a directory by a file, or a file by a directory, is refused in node's own codes (`ERR_FS_CP_NON_DIR_TO_DIR`, `ERR_FS_CP_DIR_TO_NON_DIR`); `errorOnExist` with `force` off is `ERR_FS_CP_EEXIST`, whose errno is 17, un-negated; a path onto itself or into its own subtree is `ERR_FS_CP_EINVAL`. The destination's missing parents are made. A link's target is made absolute unless `verbatimSymlinks`; a link is never overwritten by another link's copy where the destination is no link (the kernel's `EEXIST`) and is replaced where it is. `dereference` follows at the top of the copy and, with a `filter`, below it — without one, the links below a directory stay links. `preserveTimestamps` keeps the files' times and, with a filter, the directories' own. A `filter` is asked for the source and for everything below a directory, before anything is read; what it throws is what the script catches. | `copy_options.js`; `runtime/src/fs/copy.rs`; `runtime/tests/fs.rs` |
 
 **What this means for the design.**
 
@@ -377,10 +382,12 @@ position])` takes them — the engine has no Buffer to fill. A positioned
 offset where it was, as `pread` and `pwrite` do; a recursive
 `readdirSync` lists the joined relative paths, and its `Dirent`s carry
 the basename in `name` and the directory in `path`, as Node's do. The
-encodings are Node's string-answerings (Node 20+'s wording for a bad
-one — Node 18 had it famously inverted) — `utf8` and its spellings,
-`latin1`/`binary`, `ascii`, `hex`, `base64`; the two-byte families are
-outside the subset and refused as unknown. The write and append calls
+encodings are Node's, by name and in any capitalisation of one —
+`utf8` and its spellings, `latin1`/`binary`, `ascii`, `hex`, `base64`,
+`base64url`, and the two-byte `ucs2`/`ucs-2`/`utf16le`/`utf-16le`; any
+other name is refused (Node 20+'s wording for a bad one — Node 18 had
+it famously inverted), and `buffer` names the bytes themselves, which
+a whole-file read refuses (`ERR_UNKNOWN_ENCODING`). The write and append calls
 read the `flag` and `mode` options (Node's defaults `w`/`a` and
 `0o666`), `mkdirSync` the `mode` option. A flag is refused unless it is
 one of Node's spellings or a number of `O_*` bits in the kernel's range
@@ -389,10 +396,9 @@ string is put in its encoding before it is written — `ascii` as
 `latin1`, `hex` and `base64` decoded as Node decodes them, leniently. A
 string third argument of `writeFileSync` and `appendFileSync` is the
 encoding, never a flag; `writeSync` takes it after the position; an
-array of bytes is written as it is, `cpSync` copies symlinks as
-links and directory modes as Node's does — it carries neither
-`dereference` nor `verbatimSymlinks` — and a directory without
-`recursive` answers Node's own `ERR_FS_EISDIR`. The blank
+array of bytes is written as it is, and `cpSync` takes all of Node's
+options (M31) — a directory without `recursive` answers Node's own
+`ERR_FS_EISDIR`. The blank
 `fs.Stats()`/`fs.Dirent()` answer `undefined` fields with working
 methods, as Node's blanks do. A failed call throws an error object with Node's
 properties: `code`, `errno` (libuv's negative numbering), `syscall`,
@@ -405,6 +411,25 @@ itself: no host path is reachable, so no secret is; what the script may
 touch is everything the container's own processes may touch. A read
 without an encoding answers a plain array of numbers — the engine has
 no `Buffer` (M21) — and a write takes a string or such an array.
+
+**Measured** (2026-12-15, node 24.22.3 — its own `lib/fs.js` and
+`lib/internal/fs/` read, then every line compared). *Every argument is
+checked as node 24 checks it, and in its order* (M27): the options are
+refused before the path where Node reads them first, a mode is a number
+or a string of octal digits, a time is seconds, a `Date` or a numeric
+text, a negative number of seconds is now, and an option object is
+checked property by property as Node's spread copies it — an
+`undefined` property is refused where the default would be used for an
+absent one. A descriptor stands in a path's place for the three
+whole-file calls (M29). The digits of a `hex` or `base64` text are read
+off its low bytes, as `latin1` writes them. *A number in a range
+message is separated only past an unsigned int's width, and never in
+one Node builds outside its JavaScript* (M28). The `Stats` fields are
+doubles made by the engine (M30). One engine defect is worked around in
+the suite and filed upstream: an unpaired surrogate written as a
+literal is misread
+([`TriedAngle/KetteVM#119`](https://github.com/TriedAngle/KetteVM/issues/119)),
+so the encodings case builds such a string from bytes.
 
 ### 2.7 Recompile
 
@@ -659,7 +684,8 @@ against an LLM that answers from a script:
 - the engine's tools out of the script's reach: `KetteTools` is taken off
   the global object at setup, and `eval`, `Function` and `JSON` stay (M21);
 - Node's `fs` as the global `fs` (2.6, M23): the synchronous surface on
-  the container's `/`, no jail, errors thrown as Node-shaped objects;
+  the container's `/`, no jail, errors thrown as Node-shaped objects,
+  every argument checked as node 24 checks it (M27–M31);
 - a recompile asked for (2.7, M22): the patch — what `git
   format-patch` makes, carrying its own commit message and author — has
   its application as the version check: an unappliable patch is shared

@@ -42,11 +42,12 @@
 use std::ffi::CString;
 
 use vm::{
-    Handle, HandleScope, Heap, NativeFn, NativeIndex, Object, PropertyDescriptor, Smi, Tagged,
-    Thread, Value, VM,
+    HandleScope, Heap, NativeFn, NativeIndex, Object, PropertyDescriptor, Smi, Tagged, Thread,
+    Value, VM,
 };
 
 mod args;
+mod copy;
 mod descriptors;
 mod errors;
 mod flags;
@@ -54,6 +55,8 @@ mod natives;
 mod objects;
 mod table;
 mod tree;
+/// The script's values as Node reads them when it checks an argument.
+mod values;
 
 use self::descriptors::{
     close, fchmod, fchown, fdatasync, fstat, fsync, ftruncate, futimes, read_fd, write,
@@ -195,6 +198,11 @@ const MODE_PROPERTY: &str = "mode";
 const NAME_PROPERTY: &str = "name";
 const LENGTH_PROPERTY: &str = "length";
 const ENCODING_PROPERTY: &str = "encoding";
+/// The encoding a name is read in when none is named.
+const UNNAMED_ENCODING: &str = "utf8";
+/// The kernel's "now", for a time the call leaves to it.
+const TIME_NOW: libc::c_long = libc::UTIME_NOW;
+const NONE_LEFT: libc::time_t = 0;
 const DEV_PROPERTY: &str = "dev";
 const INO_PROPERTY: &str = "ino";
 const NLINK_PROPERTY: &str = "nlink";
@@ -229,13 +237,13 @@ const BASE64_DIGITS_PER_GROUP: usize = 4;
 /// The one length of base64 digits left over that makes no byte at all.
 const BASE64_DIGITS_MAKING_NOTHING: usize = 1;
 /// Base64 stops at its padding.
-const BASE64_PAD: char = '=';
+const BASE64_PAD: u8 = b'=';
 /// The digits of base64, and the two the URL-safe spelling writes for
 /// the last of them.
-const BASE64_PLUS: char = '+';
-const BASE64_SLASH: char = '/';
-const URLSAFE_PLUS: char = '-';
-const URLSAFE_SLASH: char = '_';
+const BASE64_PLUS: u8 = b'+';
+const BASE64_SLASH: u8 = b'/';
+const URLSAFE_PLUS: u8 = b'-';
+const URLSAFE_SLASH: u8 = b'_';
 const FLAG_OPTION: &str = "flag";
 const MODE_OPTION: &str = "mode";
 /// What a create makes a directory with, when no mode rides along.
@@ -251,6 +259,10 @@ const INVALID_ARG_VALUE_CODE: &str = "ERR_INVALID_ARG_VALUE";
 const OUT_OF_RANGE_CODE: &str = "ERR_OUT_OF_RANGE";
 /// The largest `uid`/`gid` the kernel takes, as Node validates it.
 const ID_LIMIT: i64 = 4294967295;
+/// The numbers a `uid` or a `gid` has, as the script gives them.
+const ID_LIMITS: std::ops::RangeInclusive<f64> = UNCHANGED_ID as f64..=ID_LIMIT as f64;
+/// The same, as Node's message spells it.
+const ID_RANGE_WORDS: &str = ">= -1 && <= 4294967295";
 /// The `uid`/`gid` that asks the kernel to change nothing.
 const UNCHANGED_ID: i64 = -1;
 
@@ -264,8 +276,6 @@ const MKDTEMP_TAIL: &str = "XXXXXX";
 const DEFAULT_FILE_MODE: u32 = 0o666;
 /// The length a truncate asked without one, and the size nothing has.
 const NO_SIZE: i64 = 0;
-/// What `copyFileSync` reads when no mode rides along: plain copy.
-const DEFAULT_COPY_MODE: i64 = 0;
 /// The one mode bit `copyFileSync` knows: refuse an existing target.
 const COPYFILE_EXCL: i64 = 1;
 
@@ -273,6 +283,39 @@ const COPYFILE_EXCL: i64 = 1;
 const WITH_FILE_TYPES_OPTION: &str = "withFileTypes";
 const RECURSIVE_OPTION: &str = "recursive";
 const FORCE_OPTION: &str = "force";
+const DEREFERENCE_OPTION: &str = "dereference";
+/// What Node says to a `copyFileSync` mode it cannot take — its own, short.
+/// No bit of a binding's `mode`: what nothing named is.
+const DEFAULT_BINDING_MODE: i32 = 0;
+/// The `mode` property of an options object, as an error names it.
+const OPTION_MODE: &str = "options.mode";
+const FLUSH_OPTION: &str = "flush";
+/// What a binding's `mode` must be, as `accessSync` and `copyFileSync`
+/// name it when it is not.
+const BINDING_MODE_MESSAGE: &str = "mode must be int32 or null/undefined";
+/// The modes a binding's `mode` may name: the `F_OK`/`R_OK`/… bits, and
+/// the `COPYFILE_*` ones.
+const BINDING_MODE_RANGE: std::ops::RangeInclusive<i32> = 0..=7;
+/// The same, as Node's message spells it.
+const BINDING_MODE_RANGE_WORDS: &str = ">= 0 && <= 7";
+/// The largest number JavaScript counts exactly, and its range as
+/// Node's message spells it.
+const SAFE_INTEGER: i64 = 9007199254740991;
+const SAFE_RANGE_WORDS: &str = ">= -9007199254740991 && <= 9007199254740991";
+/// The encoding that names the bytes themselves, and `utf8`'s other
+/// spelling.
+const BYTES_ENCODING: &str = "buffer";
+const UTF8_DASHED: &str = "utf-8";
+/// The units of the two-byte encodings, as they lie in a file.
+const BYTES_PER_UNIT: usize = 2;
+const PATH_SEPARATOR: &str = "/";
+const FILTER_OPTION: &str = "filter";
+const VERBATIM_SYMLINKS_OPTION: &str = "verbatimSymlinks";
+const ERROR_ON_EXIST_OPTION: &str = "errorOnExist";
+const PRESERVE_TIMESTAMPS_OPTION: &str = "preserveTimestamps";
+const RETRY_DELAY_OPTION: &str = "retryDelay";
+const MAX_RETRIES_OPTION: &str = "maxRetries";
+const THROW_IF_NO_ENTRY_OPTION: &str = "throwIfNoEntry";
 
 /// The global the functions ride on.
 const FS_GLOBAL: &str = "fs";
@@ -284,17 +327,24 @@ const SYS_CHOWN: &str = "chown";
 const SYS_CLOSE: &str = "close";
 const SYS_COPYFILE: &str = "copyfile";
 const SYS_CP: &str = "cp";
+/// The retrying remover's delays, as Node's defaults name them.
+const RETRY_AT_MOST: i64 = 0;
+const RETRY_DELAY_NONE: i64 = 0;
+const RETRY_DELAY_RANGE: std::ops::RangeInclusive<i64> = 0..=i32::MAX as i64;
+const RETRIES_RANGE: std::ops::RangeInclusive<i64> = 0..=u32::MAX as i64;
+const RETRY_DELAY_RANGE_WORDS: &str = ">= 0 && <= 2147483647";
+const RETRIES_RANGE_WORDS: &str = ">= 0 && <= 4294967295";
 const SYS_FCHMOD: &str = "fchmod";
 const SYS_FCHOWN: &str = "fchown";
 const SYS_FDATASYNC: &str = "fdatasync";
 const SYS_FSTAT: &str = "fstat";
 const SYS_FSYNC: &str = "fsync";
 const SYS_FTRUNCATE: &str = "ftruncate";
-const SYS_FUTIMES: &str = "futimes";
+const SYS_FUTIME: &str = "futime";
 const SYS_LCHOWN: &str = "lchown";
 const SYS_LINK: &str = "link";
 const SYS_LSTAT: &str = "lstat";
-const SYS_LUTIMES: &str = "lutimes";
+const SYS_LUTIME: &str = "lutime";
 const SYS_MKDIR: &str = "mkdir";
 const SYS_MKDTEMP: &str = "mkdtemp";
 const SYS_OPEN: &str = "open";
@@ -309,11 +359,17 @@ const SYS_STATFS: &str = "statfs";
 const SYS_SYMLINK: &str = "symlink";
 const SYS_TRUNCATE: &str = "truncate";
 const SYS_UNLINK: &str = "unlink";
-const SYS_UTIMES: &str = "utimes";
+const SYS_UTIME: &str = "utime";
 const SYS_WRITE: &str = "write";
 
-const ARGUMENT_ATIME: &str = "atime";
 const ARGUMENT_DATA: &str = "data";
+const ARGUMENT_ATIME: &str = "atime";
+const ARGUMENT_MTIME: &str = "mtime";
+const ARGUMENT_OLDPATH: &str = "oldPath";
+const ARGUMENT_EXISTING_PATH: &str = "existingPath";
+const ARGUMENT_PREFIX: &str = "prefix";
+const ARGUMENT_SRC: &str = "src";
+const ARGUMENT_TARGET: &str = "target";
 const ARGUMENT_DEST: &str = "dest";
 const ARGUMENT_FD: &str = "fd";
 const ARGUMENT_GID: &str = "gid";
@@ -321,9 +377,35 @@ const ARGUMENT_MODE: &str = "mode";
 const ARGUMENT_NEWPATH: &str = "newPath";
 const ARGUMENT_OPTIONS: &str = "options";
 const ARGUMENT_PATH: &str = "path";
+const ARGUMENT_FLAGS: &str = "flags";
+const ARGUMENT_LEN: &str = "len";
+const ARGUMENT_TIME: &str = "time";
+/// The times a call sets: the access time and the modification time.
+const TIMES_OF_A_CALL: usize = 2;
+/// What Node names the types an argument takes, in its type errors.
+const PATH_TYPES: &str = "string or an instance of Buffer or URL";
+const DATA_TYPES: &str = "string or an instance of Buffer, TypedArray, or DataView";
+const NUMBER_TYPE: &str = "number";
+/// How a received `undefined` is written.
+const SHOWN_UNDEFINED: &str = "undefined";
+/// A descriptor's number, as far as Node lets it go.
+/// The numbers a descriptor has: as the script gives them, and as
+/// they are once read.
+const DESCRIPTOR_LIMITS: std::ops::RangeInclusive<f64> = 0.0..=i32::MAX as f64;
+const DESCRIPTOR_RANGE: std::ops::RangeInclusive<i64> = 0..=i32::MAX as i64;
+const DESCRIPTOR_RANGE_WORDS: &str = ">= 0 && <= 2147483647";
+/// A mode's number: the kernel's whole unsigned range.
+const MODE_RANGE: std::ops::RangeInclusive<i64> = 0..=u32::MAX as i64;
+const MODE_RANGE_WORDS: &str = ">= 0 && <= 4294967295";
+/// The base of a mode's string.
+const OCTAL: u32 = 8;
+const MILLISECONDS_PER_SECOND: f64 = 1e3;
+const NANOSECONDS_PER_SECOND: f64 = 1e9;
+/// After "type", in a received value's name.
 const ARGUMENT_UID: &str = "uid";
 
 /// Which argument of a call holds what (engine.rs's own names).
+const FIRST_ARGUMENT: usize = 0;
 const SECOND_ARGUMENT: usize = 1;
 const THIRD_ARGUMENT: usize = 2;
 const FOURTH_ARGUMENT: usize = 3;
@@ -359,14 +441,6 @@ fn boolean<'a>(vm: &VM, heap: &'a mut Heap, value: bool) -> Tagged<'a, Value> {
 /// A path as the C string the C calls take.
 fn cstring(path: &str) -> CString {
     CString::new(path).unwrap_or_default()
-}
-
-/// A whole number of seconds as the time the C calls take.
-fn seconds(value: i64) -> libc::timespec {
-    libc::timespec {
-        tv_sec: value,
-        tv_nsec: 0,
-    }
 }
 
 /// Install the `fs` global (#24): the functions, the constants, and the

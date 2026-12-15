@@ -448,11 +448,12 @@ fn rm_of_a_full_tree_without_recursive_is_refused() {
         .expect("the setup runs");
     // Node's own refusal, its own code (an earlier round had ENOTEMPTY
     // here, which is rmdirSync's refusal, not rm's; the comparison
-    // suite measured it straight)
+    // suite measured it straight) — and the one error whose errno Node
+    // gives as it is, un-negated: 21
     let report = caught(&mut session, "fs.rmSync(root + '/full')");
     assert_eq!(
         report,
-        format!("ERR_FS_EISDIR|undefined|rm|{}/full", dir.path_string())
+        format!("ERR_FS_EISDIR|21|rm|{}/full", dir.path_string())
     );
     // the tree survives
     holds(
@@ -626,10 +627,12 @@ fn a_wrongly_shaped_call_fails_with_a_type_report() {
     let mut session = rooted(dir.path(), &engine);
 
     // a not-a-string path is Node's type error: the code names the
-    // argument, not a syscall failure
+    // argument, not a syscall failure. A number is no type error: it
+    // stands for an open file, and a number that is none is the
+    // failure of the call Node makes of it first
     session
         .eval(
-            "try { fs.readFileSync(42); } \
+            "try { fs.readFileSync(true); } \
              catch (e) { globalThis.out = e.code + '|' + e.errno + '|' + e.syscall; } 1",
         )
         .expect("the script runs");
@@ -638,10 +641,14 @@ fn a_wrongly_shaped_call_fails_with_a_type_report() {
         .expect("the host reads the property")
         .expect("the type report");
     assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|undefined");
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(42)"),
+        "EBADF|-9|fstat|undefined"
+    );
     // the message names the argument, as Node's does
     let message = text(
         &mut session,
-        "'' + (function () { try { fs.readFileSync(42); } catch (e) { return e.message; } })()",
+        "'' + (function () { try { fs.readFileSync(true); } catch (e) { return e.message; } })()",
     );
     assert!(
         message.contains("path") && message.contains("type string"),
@@ -1397,13 +1404,11 @@ fn cp_copies_links_as_links_and_directory_modes() {
         &mut session,
         "fs.lstatSync(root + '/one-link').isSymbolicLink() === true",
     );
-    // a directory without recursive is Node's own refusal, its own
-    // code, its path (measured: no dest rides it)
+    // a directory without recursive is Node's own refusal: its code and
+    // its message, and nothing else on the error — no errno, no
+    // syscall, no path (measured on node 24)
     let report = caught(&mut session, "fs.cpSync(root + '/sm', root + '/plain')");
-    assert_eq!(
-        report,
-        format!("ERR_FS_EISDIR|undefined|cp|{}/sm", dir.path_string())
-    );
+    assert_eq!(report, "ERR_FS_EISDIR|undefined|undefined|undefined");
 }
 
 #[test]
@@ -1717,4 +1722,708 @@ fn write_sync_takes_its_encoding_after_the_position() {
     assert_eq!(written, YES);
     let bytes = text(&mut session, "fs.readFileSync(root + '/w').join(',')");
     assert_eq!(bytes, "65,66");
+}
+
+#[test]
+fn a_type_error_names_what_it_received() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // Node's words for a path that is an object, and for options that are a number
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync({}); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"path\" argument must be of type string or an instance of Buffer or URL. Received an instance of Object"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(root + '/f', 42); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"options\" argument must be one of type string or object. Received type number (42)"
+    );
+    // and for an options property that is not the boolean Node insists on
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.mkdirSync(root + '/m', {recursive: 0}); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"options.recursive\" property must be of type boolean. Received type number (0)"
+    );
+}
+
+#[test]
+fn a_flag_that_is_not_a_whole_number_is_out_of_range() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.openSync(root + '/f', 1.5)");
+    assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|undefined|undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.openSync(root + '/f', 1.5); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"flags\" is out of range. It must be an integer. Received 1.5"
+    );
+    // a large round one is written with the separators Node puts in it
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.openSync(root + '/f', 1e10); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"flags\" is out of range. It must be >= -2147483648 && <= 2147483647. Received 10_000_000_000"
+    );
+}
+
+#[test]
+fn a_mode_is_a_number_or_a_string_of_octal_digits() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a string of octal digits is the mode it spells
+    holds(
+        &mut session,
+        "(function () { fs.closeSync(fs.openSync(root + '/a', 'w', '640')); \
+         return (fs.statSync(root + '/a').mode & 0o777) === 0o640; })()",
+    );
+    // the `0o` spelling is not, and nor are the digits 8 and 9
+    for (name, mode) in [("b", "0o640"), ("c", "8"), ("d", "x")] {
+        let message = text(
+            &mut session,
+            &format!(
+                "'' + (function () {{ try {{ fs.openSync(root + '/{name}', 'w', '{mode}'); }} catch (e) {{ return e.message; }} }})()"
+            ),
+        );
+        assert_eq!(
+            message,
+            format!("The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '{mode}'")
+        );
+    }
+    // a number that is not whole, or out of range
+    for (number, expected) in [
+        (1.5, "It must be an integer. Received 1.5"),
+        (-1.0, "It must be >= 0 && <= 4294967295. Received -1"),
+    ] {
+        let report = caught(
+            &mut session,
+            &format!("fs.openSync(root + '/n', 'w', {number})"),
+        );
+        assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|undefined|undefined");
+        let message = text(
+            &mut session,
+            &format!(
+                "'' + (function () {{ try {{ fs.openSync(root + '/n', 'w', {number}); }} catch (e) {{ return e.message; }} }})()"
+            ),
+        );
+        assert_eq!(
+            message,
+            format!("The value of \"mode\" is out of range. {expected}")
+        );
+    }
+    // a boolean is not a number; in a write's options the error speaks of the argument
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.chmodSync(root + '/a', true); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"mode\" argument must be of type number. Received type boolean (true)"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.writeFileSync(root + '/a', 'x', {mode: '0o600'}); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '0o600'"
+    );
+}
+
+#[test]
+fn a_descriptor_an_id_and_a_length_must_be_whole_numbers() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // a fraction is out of range; a string or null is not a number at all
+    assert_eq!(
+        caught(&mut session, "fs.closeSync(1.5)"),
+        "ERR_OUT_OF_RANGE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.closeSync('x')"),
+        "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.closeSync(null)"),
+        "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.chownSync(root + '/f', 0.5, 0)"),
+        "ERR_OUT_OF_RANGE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.chownSync(root + '/f', '0', 0)"),
+        "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.truncateSync(root + '/f', 1.5)"),
+        "ERR_OUT_OF_RANGE|undefined|undefined|undefined"
+    );
+    // Node opens the file before it looks at the length: an absent one
+    // is the open's failure, whatever the length says
+    assert_eq!(
+        caught(&mut session, "fs.truncateSync(root + '/absent', 1.5)"),
+        format!("ENOENT|-2|open|{}/absent", dir.path_string())
+    );
+    // a length that names nothing is zero; null, as Node counts it, is not nothing
+    assert_eq!(
+        caught(&mut session, "fs.truncateSync(root + '/f', null)"),
+        "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.truncateSync(root + '/f', null); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"len\" argument must be of type number. Received null"
+    );
+}
+
+#[test]
+fn a_time_is_seconds_a_fraction_of_them_a_date_or_a_numeric_string() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // a fraction of a second is kept
+    holds(
+        &mut session,
+        "(function () { fs.utimesSync(root + '/f', 12345.5, 54321.25); \
+         var s = fs.statSync(root + '/f'); \
+         return s.atimeMs === 12345500 && s.mtimeMs === 54321250; })()",
+    );
+    // a date is its time; a numeric string is seconds
+    holds(
+        &mut session,
+        "(function () { var when = new Date(981173106000); \
+         fs.utimesSync(root + '/f', when, when); return fs.statSync(root + '/f').mtimeMs === 981173106000; })()",
+    );
+    holds(
+        &mut session,
+        "(function () { fs.utimesSync(root + '/f', '12345.5', '54321'); \
+         var s = fs.statSync(root + '/f'); \
+         return s.atimeMs === 12345500 && s.mtimeMs === 54321000; })()",
+    );
+    // what is no time at all is a type error, in Node's words
+    for (given, expected) in [
+        ("NaN", "type number (NaN)"),
+        ("Infinity", "type number (Infinity)"),
+        ("'x'", "type string ('x')"),
+        ("null", "null"),
+    ] {
+        let report = caught(
+            &mut session,
+            &format!("fs.utimesSync(root + '/f', {given}, 1)"),
+        );
+        assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined");
+        let message = text(
+            &mut session,
+            &format!(
+                "'' + (function () {{ try {{ fs.utimesSync(root + '/f', {given}, 1); }} catch (e) {{ return e.message; }} }})()"
+            ),
+        );
+        assert_eq!(
+            message,
+            format!("The \"time\" argument must be an instance of Date or an Time in seconds. Received {expected}")
+        );
+    }
+}
+
+#[test]
+fn a_boolean_option_must_be_a_boolean_and_with_file_types_is_truthy() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.rmSync(root + '/nope', {force: 0}); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"options.force\" property must be of type boolean. Received type number (0)"
+    );
+    let report = caught(
+        &mut session,
+        "fs.rmdirSync(root + '/nope', {recursive: 'yes'})",
+    );
+    assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined");
+    // withFileTypes is not held to that: any truthy value makes Dirents
+    holds(
+        &mut session,
+        "(function () { fs.mkdirSync(root + '/d'); fs.writeFileSync(root + '/d/x', 'x'); \
+         var listed = fs.readdirSync(root + '/d', {withFileTypes: 1}); \
+         return listed.length === 1 && typeof listed[0].isFile === 'function' && listed[0].isFile(); })()",
+    );
+    // and readdir reads its names in the encoding it is given
+    holds(
+        &mut session,
+        "fs.readdirSync(root + '/d', 'hex').join(',') === '78'",
+    );
+    let report = caught(&mut session, "fs.readdirSync(root + '/d', 42)");
+    assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined");
+}
+
+#[test]
+fn a_descriptor_stands_in_a_paths_place() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "abcdef").expect("the file is written");
+
+    // a read starts where the descriptor sits and leaves it at the end
+    holds(
+        &mut session,
+        "(function () { var fd = fs.openSync(root + '/f', 'r'); \
+         var first = fs.readFileSync(fd, 'utf8'); var second = fs.readFileSync(fd, 'utf8'); \
+         fs.closeSync(fd); return first === 'abcdef' && second === ''; })()",
+    );
+    // a write goes where the descriptor sits, and truncates nothing
+    holds(
+        &mut session,
+        "(function () { var fd = fs.openSync(root + '/f', 'r+'); \
+         fs.writeFileSync(fd, 'XY'); fs.closeSync(fd); \
+         return fs.readFileSync(root + '/f', 'utf8') === 'XYcdef'; })()",
+    );
+    // the flag is not looked at through a descriptor — save in `utf8`,
+    // the spelling Node takes its own path for, where it is checked
+    holds(
+        &mut session,
+        "(function () { var fd = fs.openSync(root + '/f', 'r+'); \
+         fs.writeFileSync(fd, 'Z', { flag: 'zz' }); fs.closeSync(fd); \
+         return fs.readFileSync(root + '/f', 'utf8') === 'ZYcdef'; })()",
+    );
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.writeFileSync(fs.openSync(root + '/f', 'r+'), 'Z', { flag: 'zz', encoding: 'utf8' })"
+        ),
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
+    // a number that is no open file's: the fstat Node sizes its read with,
+    // or the read itself on its `utf8` path
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(999)"),
+        "EBADF|-9|fstat|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(999, 'utf8')"),
+        "EBADF|-9|read|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(-1)"),
+        "ERR_OUT_OF_RANGE|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(&mut session, "fs.writeFileSync(-1, 'x')"),
+        "EBADF|-9|write|undefined"
+    );
+    // a number that is not a C int's integer is no path either
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(1.5)"),
+        "ERR_INVALID_ARG_TYPE|undefined|undefined|undefined"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(2147483648); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"path\" argument must be of type string or an instance of Buffer or URL. Received type number (2147483648)"
+    );
+}
+
+#[test]
+fn an_encoding_is_what_node_takes_by_name() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the two-byte encodings: a unit is two bytes, a pair of surrogates two units
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/w', 'a\\u20ac\\ud83d\\ude00z', 'utf16le'); \
+         return fs.readFileSync(root + '/w', 'hex') === '6100ac203dd800de7a00'; })()",
+    );
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/w', 'ucs2') === 'a\\u20ac\\ud83d\\ude00z'",
+    );
+    // a last byte without a partner makes nothing
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/odd', [0x61, 0x00, 0xe9]); \
+         return fs.readFileSync(root + '/odd', 'ucs2') === 'a'; })()",
+    );
+    // `buffer` names the bytes; a whole file is refused in it
+    holds(
+        &mut session,
+        "(function () { fs.mkdirSync(root + '/e'); fs.writeFileSync(root + '/e/ab', 'x'); \
+         return fs.readdirSync(root + '/e', 'buffer')[0].join(',') === '97,98'; })()",
+    );
+    assert_eq!(
+        caught(&mut session, "fs.readFileSync(root + '/w', 'buffer')"),
+        "ERR_UNKNOWN_ENCODING|undefined|undefined|undefined"
+    );
+    // an empty file is an empty answer, whatever the encoding
+    std::fs::write(dir.path().join("empty"), "").expect("the empty file");
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/empty', 'buffer') === ''",
+    );
+    // a name Node does not know is refused in its words, in any capitalisation
+    // of one it does
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/w', 'UTF16LE').length === 5",
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(root + '/w', 'utf16be'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The argument 'encoding' is invalid encoding. Received 'utf16be'"
+    );
+    // the digits of a text are read off its low bytes: a pair of surrogates
+    // is `=` and nothing there, which ends them
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/b', 'ab\\ud83d\\ude00cd', 'base64'); \
+         return fs.readFileSync(root + '/b', 'hex') === '69'; })()",
+    );
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/h', '6162zz', 'hex'); \
+         return fs.readFileSync(root + '/h', 'utf8') === 'ab'; })()",
+    );
+}
+
+#[test]
+fn a_copy_follows_its_options() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    session
+        .eval(
+            "fs.mkdirSync(root + '/src'); fs.writeFileSync(root + '/src/a', 'a'); \
+             fs.writeFileSync(root + '/there', 'old');",
+        )
+        .expect("the setup runs");
+
+    // force is on unless turned off
+    holds(
+        &mut session,
+        "(function () { fs.cpSync(root + '/src/a', root + '/there'); \
+         return fs.readFileSync(root + '/there', 'utf8') === 'a'; })()",
+    );
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/there', 'old'); \
+         fs.cpSync(root + '/src/a', root + '/there', { force: false }); \
+         return fs.readFileSync(root + '/there', 'utf8') === 'old'; })()",
+    );
+    // what cannot be overwritten is refused in Node's own words
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/src/a', root + '/there', { force: false, errorOnExist: true })"
+        ),
+        format!("ERR_FS_CP_EEXIST|17|cp|{}/there", dir.path_string())
+    );
+    assert_eq!(
+        caught(&mut session, "fs.cpSync(root + '/src/a', root + '/src')"),
+        "ERR_FS_CP_NON_DIR_TO_DIR|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/src', root + '/src/inside', { recursive: true })"
+        ),
+        "ERR_FS_CP_EINVAL|undefined|undefined|undefined"
+    );
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/src', root + '/x', { dereference: true, verbatimSymlinks: true })"
+        ),
+        "ERR_INCOMPATIBLE_OPTION_PAIR|undefined|undefined|undefined"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/src/a', root + '/y', { filter: 1 }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"options.filter\" property must be of type function. Received type number (1)"
+    );
+    // a link's target is made absolute unless asked for as it stands
+    holds(
+        &mut session,
+        "(function () { fs.symlinkSync('a', root + '/src/link'); \
+         fs.cpSync(root + '/src/link', root + '/copy'); \
+         return fs.readlinkSync(root + '/copy') === root + '/src/a'; })()",
+    );
+    holds(
+        &mut session,
+        "(function () { fs.cpSync(root + '/src/link', root + '/verbatim', { verbatimSymlinks: true }); \
+         return fs.readlinkSync(root + '/verbatim') === 'a'; })()",
+    );
+    // a destination's missing parents are made
+    holds(
+        &mut session,
+        "(function () { fs.cpSync(root + '/src/a', root + '/made/here/a'); \
+         return fs.readFileSync(root + '/made/here/a', 'utf8') === 'a'; })()",
+    );
+    // the filter is asked for the source and for everything below a directory
+    holds(
+        &mut session,
+        "(function () { fs.rmSync(root + '/dest', { recursive: true, force: true }); \
+         fs.cpSync(root + '/src', root + '/dest', { recursive: true, filter: function (src) { return src !== root + '/src/a'; } }); \
+         return fs.existsSync(root + '/dest/a') === false && fs.existsSync(root + '/dest/link'); })()",
+    );
+    // what the filter throws is what the script catches
+    let thrown = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/src/a', root + '/z', { filter: function () { throw new Error('refused by the filter'); } }); return 'nothing'; } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(thrown, "refused by the filter");
+    holds(&mut session, "fs.existsSync(root + '/z') === false");
+}
+
+#[test]
+fn a_large_number_on_an_error_is_separated_as_node_separates_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // beyond an unsigned int, every third character is separated
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.chownSync(root + '/f', 68719476735, 0); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"uid\" is out of range. It must be >= -1 && <= 4294967295. Received 68_719_476_735"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.chownSync(root + '/f', 1e21, 0); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"uid\" is out of range. It must be >= -1 && <= 4294967295. Received 1e_+21"
+    );
+    // within one, nothing is separated — and never in a type error
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.chownSync(root + '/f', 4294967296, 0); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"uid\" is out of range. It must be >= -1 && <= 4294967295. Received 4294967296"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(68719476735); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"path\" argument must be of type string or an instance of Buffer or URL. Received type number (68719476735)"
+    );
+}
+
+#[test]
+fn a_stat_field_holds_what_no_small_integer_holds() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // a time far in the future is more than an integer's worth of
+    // nanoseconds: the field is the number it is, not a panic
+    session
+        .eval("fs.utimesSync(root + '/f', 1e17, 1e17);")
+        .expect("the times are set");
+    holds(&mut session, "fs.statSync(root + '/f').mtimeMs === 1e20");
+    // the fraction of a millisecond is kept
+    holds(
+        &mut session,
+        "(function () { fs.utimesSync(root + '/f', 0.0000005, 0.0000005); \
+         return fs.statSync(root + '/f').mtimeMs === 0.0005; })()",
+    );
+}
+
+#[test]
+fn a_time_is_read_as_node_reads_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    // a negative number is now; a negative text is the time it spells
+    holds(
+        &mut session,
+        "(function () { var before = Date.now(); fs.utimesSync(root + '/f', -1, -1); \
+         return fs.statSync(root + '/f').mtimeMs >= before - 1000; })()",
+    );
+    holds(
+        &mut session,
+        "(function () { fs.utimesSync(root + '/f', '-5', '-5'); \
+         return fs.statSync(root + '/f').mtimeMs === -5000; })()",
+    );
+    // a text that reads as a number, in any of JavaScript's spellings
+    holds(
+        &mut session,
+        "(function () { fs.utimesSync(root + '/f', '0x10', '1e3'); \
+         return fs.statSync(root + '/f').atimeMs === 16000 && fs.statSync(root + '/f').mtimeMs === 1000000; })()",
+    );
+    // one that does not is received as the text it is
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.utimesSync(root + '/f', 'NaN', 1); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"time\" argument must be an instance of Date or an Time in seconds. Received type string ('NaN')"
+    );
+    // the calls name their times differently
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.futimesSync(999, 'x', 1); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"atime\" argument must be an instance of Date or an Time in seconds. Received type string ('x')"
+    );
+}
+
+#[test]
+fn the_removers_check_their_options_as_node_does() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    session
+        .eval(
+            "fs.writeFileSync(root + '/file', 'f'); fs.mkdirSync(root + '/full'); \
+             fs.writeFileSync(root + '/full/keep', 'k');",
+        )
+        .expect("the setup runs");
+
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.rmSync(root + '/file', 'x'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The \"options\" argument must be of type object. Received type string ('x')"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.rmSync(root + '/file', { maxRetries: -1 }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"options.maxRetries\" is out of range. It must be >= 0 && <= 4294967295. Received -1"
+    );
+    // a directory without recursive is the one error whose errno Node
+    // gives as it is
+    assert_eq!(
+        caught(&mut session, "fs.rmSync(root + '/full', { force: true })"),
+        format!("ERR_FS_EISDIR|21|rm|{}/full", dir.path_string())
+    );
+    // with recursive, a file unlinks — and rmdir's recursive refuses it
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.rmdirSync(root + '/file', { recursive: true })"
+        ),
+        format!("ENOTDIR|-20|rmdir|{}/file", dir.path_string())
+    );
+    holds(
+        &mut session,
+        "fs.rmSync(root + '/file', { recursive: true }) === undefined",
+    );
+    holds(&mut session, "fs.existsSync(root + '/file') === false");
+    // a missing path is the lookup's own error
+    assert_eq!(
+        caught(&mut session, "fs.rmSync(root + '/absent')"),
+        format!("ENOENT|-2|lstat|{}/absent", dir.path_string())
+    );
+}
+
+#[test]
+fn a_mode_a_link_type_and_an_access_mode_are_checked_first() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "hello").expect("the file is written");
+
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.mkdirSync({}, { mode: 1.5 }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"options.mode\" is out of range. It must be an integer. Received 1.5"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.symlinkSync(42, root + '/l', 'x'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. Received 'x'"
+    );
+    // the binding's own words for a mode it cannot take
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.accessSync(root + '/f', 'x'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(message, "mode must be int32 or null/undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.accessSync(root + '/f', 8); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(message, "mode is out of range: >= 0 && <= 7");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.accessSync(root + '/f', NaN); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(message, "mode is out of range");
+    // a length that is negative is zero
+    holds(
+        &mut session,
+        "(function () { fs.truncateSync(root + '/f', -5); return fs.statSync(root + '/f').size === 0; })()",
+    );
 }

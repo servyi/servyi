@@ -5,10 +5,12 @@ use std::fs::OpenOptions;
 use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt;
 
-use vm::{Args, Heap, Value, VM};
+use super::*;
+use vm::{Args, Heap, ThreadState, VM};
 
-use super::args::{number, text};
+use super::args::{argument, kind_of, whole};
 use super::errors::{flags_out_of_range, invalid_flags, FsError};
+use super::values::{self, Kind};
 
 /// What `openSync` asked for: Node's string flags, or the numeric
 /// constants.
@@ -89,15 +91,7 @@ impl OpenFlags {
 }
 
 /// The kernel's range for a number of flag bits.
-const FLAG_BITS_RANGE: RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
-
-/// A boolean as Node writes it in a message.
-const TRUE_WRITTEN: &str = "true";
-const FALSE_WRITTEN: &str = "false";
-/// What an argument that is neither a string nor a number is called in
-/// the message — Node prints its own inspection of the value, which
-/// this runtime does not build.
-const NEITHER_STRING_NOR_NUMBER: &str = "a value that is neither a string nor a number";
+pub(super) const FLAG_BITS_RANGE: RangeInclusive<i64> = i32::MIN as i64..=i32::MAX as i64;
 
 /// The flags argument: a string among Node's spellings, a whole number
 /// of `O_*` bits — or nothing named, which is `r`. Anything else is
@@ -105,40 +99,33 @@ const NEITHER_STRING_NOR_NUMBER: &str = "a value that is neither a string nor a 
 pub(super) fn open_flags(
     vm: &VM,
     heap: &mut Heap,
+    state: &ThreadState,
     args: &Args,
     index: usize,
 ) -> Result<OpenFlags, FsError> {
-    if args.len() <= index {
-        return Ok(OpenFlags::READ);
+    match kind_of(heap, state, args, index) {
+        None | Some(Kind::Undefined | Kind::Null) => Ok(OpenFlags::READ),
+        Some(Kind::String) => argument(heap, state, args, index, |heap, _scope, rooted| {
+            parse_flags(&values::string(heap, rooted.as_tagged(heap)).unwrap_or_default())
+        })
+        .unwrap_or(Ok(OpenFlags::READ)),
+        Some(Kind::Number) => argument(heap, state, args, index, |heap, _scope, rooted| {
+            let number = rooted.as_tagged(heap).as_number(heap).unwrap_or_default();
+            let bits = whole(ARGUMENT_FLAGS, number)?;
+            if FLAG_BITS_RANGE.contains(&bits) {
+                bits_flags(bits)
+            } else {
+                Err(flags_out_of_range(&values::number_text(number, true)))
+            }
+        })
+        .unwrap_or(Ok(OpenFlags::READ)),
+        _ => Err(invalid_flags(
+            &argument(heap, state, args, index, |heap, _scope, rooted| {
+                values::shown(vm, heap, state, rooted)
+            })
+            .unwrap_or_default(),
+        )),
     }
-    if let Some(flags) = text(heap, args, index) {
-        return parse_flags(&flags);
-    }
-    if let Some(bits) = number(heap, args, index) {
-        return bits_flags(bits);
-    }
-    // null and undefined name no flag: `r` is Node's default
-    let named = args.get_handle(heap, index).as_tagged(heap).raw();
-    let unnamed = [
-        vm.known().undefined.get(heap).raw(),
-        vm.known().null.get(heap).raw(),
-    ];
-    if unnamed.contains(&named) {
-        return Ok(OpenFlags::READ);
-    }
-    Err(invalid_flags(&shown(vm, heap, named)))
-}
-
-/// What a flag argument that is neither a string nor a number shows of
-/// itself in the message.
-fn shown(vm: &VM, heap: &Heap, value: Value) -> String {
-    if value == vm.known().true_object.get(heap).raw() {
-        return TRUE_WRITTEN.to_string();
-    }
-    if value == vm.known().false_object.get(heap).raw() {
-        return FALSE_WRITTEN.to_string();
-    }
-    NEITHER_STRING_NOR_NUMBER.to_string()
 }
 
 /// Node's string flags, as Node spells them. Every other string is

@@ -9,11 +9,13 @@ use std::path::Path;
 
 use vm::{
     Args, CallInfo, Handle, HandleScope, HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Object,
-    PropertyDescriptor, Tagged, ThreadState, Value, VM,
+    PropertyDescriptor, StringData, Tagged, ThreadState, Value, VM,
 };
 
 use crate::engine::Host;
 
+use super::args::{decode, Encoding, Text};
+use super::errors::FsError;
 use super::*;
 
 /// A fresh plain object, `Object.prototype` behind it.
@@ -32,6 +34,69 @@ pub(super) fn plain_object<'s>(
         scope,
     );
     scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY))
+}
+
+/// A byte string as the script's answer: an array of numbers, each a
+/// byte — the shape the subset answers bytes in (2.6), where Node
+/// answers a Buffer.
+pub(super) fn bytes_array<'a>(
+    heap: &'a mut Heap,
+    state: &ThreadState,
+    bytes: &[u8],
+) -> Tagged<'a, Value> {
+    state.handle_scope(|scope| {
+        let values: Vec<Tagged<'static, Value>> = bytes
+            .iter()
+            .map(|byte| Smi::new(i64::from(*byte)).into_tagged())
+            .collect();
+        let staged = scope.stage(&values);
+        let array = heap.new_array(&scope, staged);
+        array.erase()
+    })
+}
+
+/// Text as a script string, through the engine's own making: a byte to
+/// a character stays as it is, UTF-16 units stay as they are — an
+/// unpaired surrogate included.
+pub(super) fn intern_text<'a>(
+    vm: &VM,
+    heap: &'a mut Heap,
+    scope: &HandleScope<'_>,
+    text: &Text,
+) -> Tagged<'a, Value> {
+    let interned = match text {
+        Text::Latin1(bytes) => vm.interner().intern(heap, scope, StringData::Latin1(bytes)),
+        Text::Utf16(units) => vm.interner().intern(heap, scope, StringData::Utf16(units)),
+    };
+    interned.as_tagged(heap).erase()
+}
+
+/// A text a call answers, in the encoding its options named: the bytes
+/// themselves for `buffer`, the text decoded in the encoding, or the
+/// text as it is. Rooted before it is answered.
+pub(super) fn text_value<'s>(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    scope: &'s HandleScope<'_>,
+    text: &str,
+    encoding: &Encoding,
+) -> Result<Handle<'s, Value>, FsError> {
+    match encoding {
+        Encoding::None | Encoding::Unspecified => Ok(scope.handle(intern_text(
+            vm,
+            heap,
+            scope,
+            &Text::Latin1(text.as_bytes().to_vec()),
+        ))),
+        Encoding::Bytes => Ok(scope.handle(bytes_array(heap, state, text.as_bytes()))),
+        Encoding::Text(name) => Ok(scope.handle(intern_text(
+            vm,
+            heap,
+            scope,
+            &decode(text.as_bytes(), name)?,
+        ))),
+    }
 }
 
 /// Define a string-valued property on `object`.
@@ -55,14 +120,14 @@ pub(super) fn set_string(
     .expect("the object is extendable");
 }
 
-/// Define a number-valued property on `object`.
-pub(super) fn set_number(
+/// Define a property on `object` with the value `value`.
+fn set_value(
     vm: &VM,
     heap: &mut Heap,
     scope: &HandleScope<'_>,
     object: Handle<'_, Object>,
     name: &str,
-    value: i64,
+    value: Handle<'_, Value>,
 ) {
     let property = name_handle(vm, heap, scope, name);
     let _defined = Object::define_own_property_ordinary(
@@ -70,7 +135,31 @@ pub(super) fn set_number(
         scope,
         object,
         property,
-        PropertyDescriptor::data(scope.handle(Smi::new(value).into_tagged())),
+        PropertyDescriptor::data(value),
+    )
+    .expect("the object is extendable");
+}
+
+/// Define a number-valued property on `object`. The number is the
+/// engine's own making — a small integer where it is one, boxed
+/// otherwise — for a file's size or time runs past what an integer
+/// holds, and Node's numbers are doubles throughout.
+pub(super) fn set_number(
+    vm: &VM,
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    object: Handle<'_, Object>,
+    name: &str,
+    value: f64,
+) {
+    let property = name_handle(vm, heap, scope, name);
+    let number = scope.handle(heap.new_number(value));
+    let _defined = Object::define_own_property_ordinary(
+        heap,
+        scope,
+        object,
+        property,
+        PropertyDescriptor::data(number),
     )
     .expect("the object is extendable");
 }
@@ -123,31 +212,37 @@ pub(super) fn dirent_class<'a>(
 // ── Stats, Dirent, and their methods ─────────────────────────────
 
 /// One field of a `Stats`: its name and the metadata read that answers
-/// it.
-pub(super) type StatsField = (&'static str, fn(&Metadata) -> i64);
+/// it, as the double Node answers.
+pub(super) type StatsField = (&'static str, fn(&Metadata) -> f64);
 
 /// The numeric fields of a `Stats`, one row each: the name and the
 /// metadata read that answers it. The blank constructor writes the
 /// same names with zeros — one table, both shapes (Node's own fields).
 const STATS_FIELDS: &[StatsField] = &[
-    (DEV_PROPERTY, |metadata| metadata.dev() as i64),
-    (INO_PROPERTY, |metadata| metadata.ino() as i64),
+    (DEV_PROPERTY, |metadata| metadata.dev() as f64),
+    (INO_PROPERTY, |metadata| metadata.ino() as f64),
     (MODE_PROPERTY, |metadata| {
-        i64::from(metadata.mode() & MODE_FULL)
+        f64::from(metadata.mode() & MODE_FULL)
     }),
-    (NLINK_PROPERTY, |metadata| metadata.nlink() as i64),
-    (UID_PROPERTY, |metadata| i64::from(metadata.uid())),
-    (GID_PROPERTY, |metadata| i64::from(metadata.gid())),
-    (RDEV_PROPERTY, |metadata| metadata.rdev() as i64),
-    (SIZE_PROPERTY, |metadata| metadata.size() as i64),
-    (BLKSIZE_PROPERTY, |metadata| metadata.blksize() as i64),
-    (BLOCKS_PROPERTY, |metadata| metadata.blocks() as i64),
-    (ATIME_MS_PROPERTY, |metadata| milliseconds(metadata.atime())),
-    (MTIME_MS_PROPERTY, |metadata| milliseconds(metadata.mtime())),
-    (CTIME_MS_PROPERTY, |metadata| milliseconds(metadata.ctime())),
+    (NLINK_PROPERTY, |metadata| metadata.nlink() as f64),
+    (UID_PROPERTY, |metadata| f64::from(metadata.uid())),
+    (GID_PROPERTY, |metadata| f64::from(metadata.gid())),
+    (RDEV_PROPERTY, |metadata| metadata.rdev() as f64),
+    (SIZE_PROPERTY, |metadata| metadata.size() as f64),
+    (BLKSIZE_PROPERTY, |metadata| metadata.blksize() as f64),
+    (BLOCKS_PROPERTY, |metadata| metadata.blocks() as f64),
+    (ATIME_MS_PROPERTY, |metadata| {
+        milliseconds(metadata.atime(), metadata.atime_nsec())
+    }),
+    (MTIME_MS_PROPERTY, |metadata| {
+        milliseconds(metadata.mtime(), metadata.mtime_nsec())
+    }),
+    (CTIME_MS_PROPERTY, |metadata| {
+        milliseconds(metadata.ctime(), metadata.ctime_nsec())
+    }),
     // Linux gives no birth time of its own: the change time stands in
     (BIRTHTIME_MS_PROPERTY, |metadata| {
-        milliseconds(metadata.ctime())
+        milliseconds(metadata.ctime(), metadata.ctime_nsec())
     }),
 ];
 
@@ -170,19 +265,20 @@ pub(super) fn stats_object<'a>(
 }
 
 /// One `Dirent`: the name, the parent directory it sits in (Node's
-/// `path`), the mode, and the methods.
-pub(super) fn dirent<'s>(
+/// `path`), the mode, and the methods. The name is a script value, for
+/// a listing may name it in an encoding.
+pub(super) fn dirent_named<'s>(
     vm: &VM,
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
-    name: &str,
+    name: Handle<'_, Value>,
     parent: &str,
     mode: u32,
 ) -> Handle<'s, Object> {
     let object = plain_object(vm, heap, scope);
-    set_string(vm, heap, scope, object, NAME_PROPERTY, name);
+    set_value(vm, heap, scope, object, NAME_PROPERTY, name);
     set_string(vm, heap, scope, object, DIRENT_PATH_PROPERTY, parent);
-    set_number(vm, heap, scope, object, MODE_PROPERTY, i64::from(mode));
+    set_number(vm, heap, scope, object, MODE_PROPERTY, f64::from(mode));
     attach_methods(vm, heap, scope, object);
     object
 }
@@ -299,9 +395,12 @@ pub(super) fn is_socket<'a>(
 const NO_MODE: u32 = 0;
 
 /// The milliseconds a second carries.
-const MS_PER_SECOND: i64 = 1000;
+const MS_PER_SECOND: f64 = 1e3;
+/// The nanoseconds a millisecond carries.
+const NS_PER_MS: f64 = 1e6;
 
-/// A time in whole seconds since the epoch, as whole milliseconds.
-pub(super) fn milliseconds(seconds: i64) -> i64 {
-    seconds.saturating_mul(MS_PER_SECOND)
+/// A time in whole seconds since the epoch, as milliseconds with the
+/// fraction the nanoseconds make — Node's own sum.
+pub(super) fn milliseconds(seconds: i64, nanoseconds: i64) -> f64 {
+    seconds as f64 * MS_PER_SECOND + nanoseconds as f64 / NS_PER_MS
 }
