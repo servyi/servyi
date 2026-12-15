@@ -179,6 +179,26 @@ pub(super) fn io_error_to(
     failure(nearest_errno(&error), syscall, Some(path), Some(dest))
 }
 
+/// A flag that is neither one of Node's spellings nor a number of bits,
+/// as Node reports one — `The argument 'flags' is invalid. Received 'zz'`.
+pub(super) fn invalid_flags(received: &str) -> FsError {
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!("The argument 'flags' is invalid. Received {received}"),
+    )
+}
+
+/// A number of flag bits outside the kernel's range, as Node reports one.
+pub(super) fn flags_out_of_range(received: &str) -> FsError {
+    FsError::new(
+        OUT_OF_RANGE_CODE,
+        format!(
+            "The value of \"flags\" is out of range. \
+             It must be >= -2147483648 && <= 2147483647. Received {received}"
+        ),
+    )
+}
+
 /// The data argument was neither a string nor an array of numbers.
 pub(super) fn not_data() -> FsError {
     FsError::new(

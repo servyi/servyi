@@ -217,19 +217,25 @@ const MTIME_MS_PROPERTY: &str = "mtimeMs";
 const CTIME_MS_PROPERTY: &str = "ctimeMs";
 const BIRTHTIME_MS_PROPERTY: &str = "birthtimeMs";
 
-/// The flag letters: `r`/`w`/`a` base, `+` both, `x` exclusive.
-const READ_BYTE: u8 = b'r';
-const WRITE_BYTE: u8 = b'w';
-const APPEND_BYTE: u8 = b'a';
-const PLUS_MARK: char = '+';
-const EXCLUSIVE_MARK: char = 'x';
-const EXCLUSIVE_BYTE: u8 = b'x';
-
 /// A byte's whole range, as a written value.
 const BYTE_RANGE: std::ops::RangeInclusive<i64> = 0..=255;
 
 /// The high bit the `ascii` decoding drops.
 const ASCII_MASK: u8 = 0o177;
+/// The hex digits that make a byte.
+const HEX_DIGITS_PER_BYTE: usize = 2;
+/// The base64 digits that make a group of three bytes.
+const BASE64_DIGITS_PER_GROUP: usize = 4;
+/// The one length of base64 digits left over that makes no byte at all.
+const BASE64_DIGITS_MAKING_NOTHING: usize = 1;
+/// Base64 stops at its padding.
+const BASE64_PAD: char = '=';
+/// The digits of base64, and the two the URL-safe spelling writes for
+/// the last of them.
+const BASE64_PLUS: char = '+';
+const BASE64_SLASH: char = '/';
+const URLSAFE_PLUS: char = '-';
+const URLSAFE_SLASH: char = '_';
 const FLAG_OPTION: &str = "flag";
 const MODE_OPTION: &str = "mode";
 /// What a create makes a directory with, when no mode rides along.
@@ -311,7 +317,6 @@ const ARGUMENT_DATA: &str = "data";
 const ARGUMENT_DEST: &str = "dest";
 const ARGUMENT_FD: &str = "fd";
 const ARGUMENT_GID: &str = "gid";
-const ARGUMENT_FLAGS: &str = "flags";
 const ARGUMENT_MODE: &str = "mode";
 const ARGUMENT_NEWPATH: &str = "newPath";
 const ARGUMENT_OPTIONS: &str = "options";
@@ -321,6 +326,7 @@ const ARGUMENT_UID: &str = "uid";
 /// Which argument of a call holds what (engine.rs's own names).
 const SECOND_ARGUMENT: usize = 1;
 const THIRD_ARGUMENT: usize = 2;
+const FOURTH_ARGUMENT: usize = 3;
 
 /// `mode`'s file-type bits, as the method natives test them.
 const MODE_TYPE_MASK: u32 = 0o170000;

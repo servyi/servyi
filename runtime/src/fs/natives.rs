@@ -13,14 +13,14 @@ use vm::{Args, CallInfo, Heap, HostCtx, Tagged, ThreadState, Value, VM};
 use crate::engine::Host;
 
 use super::args::{
-    content, decode, dest_argument, encoding_name, number, option_flag, option_number,
-    option_string, path_argument, text,
+    content, decode, dest_argument, encode, encoding_name, number, option_flag, option_number,
+    option_string, path_argument, text, Content,
 };
 use super::errors::{
     both_paths, errno_of, from_errno, from_errno_without_path, id_error, io_error, io_error_to,
     last_errno, not_a_number, not_a_path, throw, FsError,
 };
-use super::flags::{open_flags, open_options, parse_flags};
+use super::flags::{open_flags, open_options, parse_flags, OpenFlags};
 use super::objects::{dirent, mode_of, plain_object, set_number, stats_object};
 use super::tree::{copy_one, walk};
 use super::*;
@@ -195,7 +195,7 @@ pub(super) fn open<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
         Ok(path) => path,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let flags = match open_flags(heap, &args, SECOND_ARGUMENT) {
+    let flags = match open_flags(vm, heap, &args, SECOND_ARGUMENT) {
         Ok(flags) => flags,
         Err(error) => return throw(vm, heap, state, error),
     };
@@ -233,7 +233,16 @@ pub(super) fn read_file<'a>(
         Err(error) => return throw(vm, heap, state, error),
     };
     let flag = option_string(vm, heap, state, &args, SECOND_ARGUMENT, FLAG_OPTION);
-    let bytes = match read_by_flag(&path, flag.as_deref()) {
+    // a flag that is not one of Node's spellings is refused before
+    // anything is opened
+    let flag = match flag.as_deref() {
+        Some(flag) => match parse_flags(flag) {
+            Ok(flag) => Some(flag),
+            Err(error) => return throw(vm, heap, state, error),
+        },
+        None => None,
+    };
+    let bytes = match read_by_flag(&path, flag) {
         Ok(bytes) => bytes,
         // reading a directory is the read's own error; the open's is
         // the ENOENT an absent path answers. Node leaves the path off
@@ -271,11 +280,11 @@ pub(super) fn read_file<'a>(
 
 /// Read a whole file, through the flag the caller named (Node's
 /// default for a read is `r`).
-fn read_by_flag(path: &str, flag: Option<&str>) -> io::Result<Vec<u8>> {
+fn read_by_flag(path: &str, flag: Option<OpenFlags>) -> io::Result<Vec<u8>> {
     match flag {
         None => std::fs::read(path),
         Some(flag) => {
-            let mut opened = open_options(&parse_flags(flag), DEFAULT_FILE_MODE).open(path)?;
+            let mut opened = open_options(&flag, DEFAULT_FILE_MODE).open(path)?;
             let mut bytes = Vec::new();
             let _read = opened.read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -384,13 +393,17 @@ pub(super) fn write_file<'a>(
         Ok(content) => content,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let flag = option_string(vm, heap, state, &args, THIRD_ARGUMENT, FLAG_OPTION);
-    let mode = option_number(vm, heap, state, &args, THIRD_ARGUMENT, MODE_OPTION)
-        .map(|mode| mode as u32)
-        .unwrap_or(DEFAULT_FILE_MODE);
+    let bytes = match write_bytes(vm, heap, state, &args, content) {
+        Ok(bytes) => bytes,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let opened = match write_opened(vm, heap, state, &args, WRITE_FLAG) {
+        Ok(opened) => opened,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     effect_call(vm, heap, state, &args, SYS_OPEN, |path| {
-        let mut opened = write_options(flag.as_deref(), WRITE_FLAG, mode).open(path)?;
-        io::Write::write_all(&mut opened, content.bytes())
+        let mut opened = opened.open(path)?;
+        io::Write::write_all(&mut opened, &bytes)
     })
 }
 
@@ -408,13 +421,17 @@ pub(super) fn append_file<'a>(
         Ok(content) => content,
         Err(error) => return throw(vm, heap, state, error),
     };
-    let flag = option_string(vm, heap, state, &args, THIRD_ARGUMENT, FLAG_OPTION);
-    let mode = option_number(vm, heap, state, &args, THIRD_ARGUMENT, MODE_OPTION)
-        .map(|mode| mode as u32)
-        .unwrap_or(DEFAULT_FILE_MODE);
+    let bytes = match write_bytes(vm, heap, state, &args, content) {
+        Ok(bytes) => bytes,
+        Err(error) => return throw(vm, heap, state, error),
+    };
+    let opened = match write_opened(vm, heap, state, &args, APPEND_FLAG) {
+        Ok(opened) => opened,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     effect_call(vm, heap, state, &args, SYS_OPEN, |path| {
-        let mut opened = write_options(flag.as_deref(), APPEND_FLAG, mode).open(path)?;
-        io::Write::write_all(&mut opened, content.bytes())
+        let mut opened = opened.open(path)?;
+        io::Write::write_all(&mut opened, &bytes)
     })
 }
 
@@ -422,10 +439,41 @@ pub(super) fn append_file<'a>(
 const WRITE_FLAG: &str = "w";
 const APPEND_FLAG: &str = "a";
 
+/// The bytes a write call sends: the content in the encoding its third
+/// argument names — a string is the encoding, as Node reads it, and an
+/// object's `encoding` is it.
+fn write_bytes(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    args: &Args,
+    content: Content,
+) -> Result<Vec<u8>, FsError> {
+    let encoding = encoding_name(vm, heap, state, args, THIRD_ARGUMENT)?;
+    encode(content, encoding)
+}
+
+/// How a write call opens its file: the flag its third argument's
+/// object names, or the call's own default; and the mode a create makes
+/// the file with.
+fn write_opened(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    args: &Args,
+    default: &'static str,
+) -> Result<OpenOptions, FsError> {
+    let flag = option_string(vm, heap, state, args, THIRD_ARGUMENT, FLAG_OPTION);
+    let mode = option_number(vm, heap, state, args, THIRD_ARGUMENT, MODE_OPTION)
+        .map(|mode| mode as u32)
+        .unwrap_or(DEFAULT_FILE_MODE);
+    write_options(flag.as_deref(), default, mode)
+}
+
 /// The `OpenOptions` of a write call: the flag the script named, or
-/// the default.
-fn write_options(flag: Option<&str>, default: &str, mode: u32) -> OpenOptions {
-    open_options(&parse_flags(flag.unwrap_or(default)), mode)
+/// the default. A flag that is not one of Node's spellings is refused.
+fn write_options(flag: Option<&str>, default: &str, mode: u32) -> Result<OpenOptions, FsError> {
+    Ok(open_options(&parse_flags(flag.unwrap_or(default))?, mode))
 }
 
 /// `mkdirSync(path[, options])`: `recursive` makes every level and

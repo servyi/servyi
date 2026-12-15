@@ -2,7 +2,8 @@
 //! (null bytes refused at the door), the content of a write, the
 //! encoding of a read, the options' flags.
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use vm::{Args, Handle, HandleScope, Heap, Object, Tagged, ThreadState, Value, VM};
 
@@ -15,16 +16,6 @@ use super::*;
 pub(super) enum Content {
     Text(String),
     Bytes(Vec<u8>),
-}
-
-impl Content {
-    /// The bytes of the content.
-    pub(super) fn bytes(&self) -> &[u8] {
-        match self {
-            Content::Text(text) => text.as_bytes(),
-            Content::Bytes(bytes) => bytes,
-        }
-    }
 }
 
 /// Read argument `index` of a call, when it is a string.
@@ -158,7 +149,16 @@ pub(super) fn encoding_name(
     if let Some(name) = text(heap, args, index) {
         return Ok(Some(name));
     }
+    // nothing passed, or null or undefined in its place: no encoding named
     if args.len() <= index {
+        return Ok(None);
+    }
+    let named = args.get_handle(heap, index).as_tagged(heap).raw();
+    let unnamed = [
+        vm.known().undefined.get(heap).raw(),
+        vm.known().null.get(heap).raw(),
+    ];
+    if unnamed.contains(&named) {
         return Ok(None);
     }
     state.handle_scope(|scope| -> Result<Option<String>, FsError> {
@@ -212,6 +212,67 @@ pub(super) fn decode(bytes: &[u8], encoding: &str) -> Result<String, FsError> {
         "base64" => Ok(STANDARD.encode(bytes)),
         _ => Err(invalid_encoding(&format!("'{encoding}'"))),
     }
+}
+
+/// Node's base64 on the way in: any length of padding, or none, and
+/// the last digits' leftover bits ignored.
+static LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// The bytes a write sends: the content in its encoding, as Node puts
+/// it. An array of bytes goes as it is — Node ignores the encoding for
+/// a Buffer. A string is UTF-8 without an encoding; `latin1`, `binary`
+/// and `ascii` keep each character's low byte; `hex` and `base64` are
+/// decoded as Node decodes them, leniently — hex stops at the first
+/// character that is no digit of it, and base64 skips what is not a
+/// digit of it and stops at its padding.
+pub(super) fn encode(content: Content, encoding: Option<String>) -> Result<Vec<u8>, FsError> {
+    let text = match content {
+        Content::Bytes(bytes) => return Ok(bytes),
+        Content::Text(text) => text,
+    };
+    let Some(encoding) = encoding else {
+        return Ok(text.into_bytes());
+    };
+    match encoding.to_lowercase().as_str() {
+        "utf8" | "utf-8" => Ok(text.into_bytes()),
+        "latin1" | "binary" | "ascii" => Ok(text.encode_utf16().map(|unit| unit as u8).collect()),
+        "hex" => Ok(hex_bytes(&text)),
+        "base64" | "base64url" => Ok(base64_bytes(&text)),
+        _ => Err(invalid_encoding(&format!("'{encoding}'"))),
+    }
+}
+
+/// The leading run of hex digits, two to a byte; a last digit without
+/// a partner makes nothing.
+fn hex_bytes(text: &str) -> Vec<u8> {
+    let digits: String = text.chars().take_while(char::is_ascii_hexdigit).collect();
+    let paired = digits.len() - digits.len() % HEX_DIGITS_PER_BYTE;
+    hex::decode(&digits[..paired]).unwrap_or_default()
+}
+
+/// Node's base64: the digits until the padding, in either alphabet, the
+/// leftover digits of a group making nothing.
+fn base64_bytes(text: &str) -> Vec<u8> {
+    let digits: String = text
+        .chars()
+        .take_while(|c| *c != BASE64_PAD)
+        .filter_map(|c| match c {
+            URLSAFE_PLUS => Some(BASE64_PLUS),
+            URLSAFE_SLASH => Some(BASE64_SLASH),
+            c if c.is_ascii_alphanumeric() || c == BASE64_PLUS || c == BASE64_SLASH => Some(c),
+            _ => None,
+        })
+        .collect();
+    let digits = match digits.len() % BASE64_DIGITS_PER_GROUP {
+        BASE64_DIGITS_MAKING_NOTHING => &digits[..digits.len() - BASE64_DIGITS_MAKING_NOTHING],
+        _ => digits.as_str(),
+    };
+    LENIENT_BASE64.decode(digits).unwrap_or_default()
 }
 
 /// A string option of the options argument: `options.name`, when it is

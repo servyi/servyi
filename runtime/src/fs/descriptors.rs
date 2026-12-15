@@ -11,7 +11,7 @@ use vm::{Args, CallInfo, HostCtx, Tagged, Value};
 
 use crate::engine::Host;
 
-use super::args::{content, number};
+use super::args::{content, encode, encoding_name, number};
 use super::errors::{id_error, not_a_number, throw};
 use super::objects::stats_object;
 use super::*;
@@ -217,6 +217,13 @@ pub(super) fn write<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
         Ok(content) => content,
         Err(error) => return throw(vm, heap, state, error),
     };
+    // the encoding of a string is the fourth argument, after the position
+    let bytes = match encoding_name(vm, heap, state, &args, FOURTH_ARGUMENT)
+        .and_then(|encoding| encode(content, encoding))
+    {
+        Ok(bytes) => bytes,
+        Err(error) => return throw(vm, heap, state, error),
+    };
     let position = number(heap, &args, THIRD_ARGUMENT);
     let written = host
         .fds
@@ -228,15 +235,14 @@ pub(super) fn write<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
                 // file's own offset, as Node's does
                 let at = position as u64;
                 let mut written = 0;
-                let bytes = content.bytes();
                 while written < bytes.len() {
                     let more = open.file.write_at(&bytes[written..], at + written as u64)?;
                     written += more;
                 }
                 Ok(written)
             } else {
-                io::Write::write_all(&mut open.file, content.bytes())?;
-                Ok(content.bytes().len())
+                io::Write::write_all(&mut open.file, &bytes)?;
+                Ok(bytes.len())
             }
         });
     match written {

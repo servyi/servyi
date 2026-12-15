@@ -100,6 +100,7 @@ one of its variants there; see M11.
 | M23 | **Node's `fs` answers what a real Node answers.** Every case of the comparison suite — scripts in the subset both engines share, run verbatim under Node 18 and under this engine — prints the same lines on both sides: the encodings over 213 files of bytes (2,343 answers), reads and writes, descriptors, links, directory shapes, and the fields of the error objects. | `runtime/tests/fs_conformance.rs`, over the cases in `runtime/tests/fs_conformance_cases/` |
 | M24 | **A script's `true` is the engine's boolean object, not a small integer.** A host function reads a boolean argument by identity with the engine's known `true`; read as a number it is nothing. Every host function that takes a flag from the script reads it so. | `runtime/src/fs/args.rs` (`truthy`); the options tests of `runtime/tests/fs.rs` |
 | M25 | **What Node puts on an error, and what it leaves off.** A type error and a value error — `ERR_INVALID_ARG_TYPE`, `ERR_INVALID_ARG_VALUE`, `ERR_OUT_OF_RANGE` — carry `code` and `message` only: no `errno`, no `syscall`, no path. A bad descriptor's message names the syscall and no number: `EBADF: bad file descriptor, close`. A directory read: `EISDIR`, the syscall `read`, no path. **The empty path differs by version:** node 24.22.3 reports it — for `fs.readFileSync('')`, `ENOENT`, the syscall `open`, `path: ''`, and the message `ENOENT: no such file or directory, open ''` — and node 18.19.1 left it off the object and out of the message. This runtime answers as node 24 does: an empty string is the empty path, not the absence of one. | the comparison suite's `errors_shapes.js` (on CI, node 24; here, node 18); `runtime/tests/fs.rs` for the empty path |
+| M26 | **Node's flags, and its decoders on the way in** (node 18.19.1). It takes exactly `r`, `rs`, `sr`, `r+`, `rs+`, `sr+`, `w`, `wx`, `xw`, `w+`, `wx+`, `xw+`, `a`, `ax`, `xa`, `a+`, `ax+`, `xa+`, `as`, `sa`, `as+`, `sa+`, and answers every other string with `ERR_INVALID_ARG_VALUE` — `The argument 'flags' is invalid. Received 'zz'`. A number of bits must fit an int32 (`ERR_OUT_OF_RANGE`); null and undefined are `r`; a boolean or an object is refused. A string written with an encoding is encoded: `latin1`, `binary` and `ascii` keep each character's low byte; hex takes the leading run of digits and drops an odd last one; base64 skips what is not a digit of it, takes either alphabet, and stops at `=`. A string third argument is the encoding, never a flag; an explicitly passed `undefined` is nothing named. | the comparison suite's `flags.js` and `encodings_write.js` |
 
 **What this means for the design.**
 
@@ -381,7 +382,14 @@ one — Node 18 had it famously inverted) — `utf8` and its spellings,
 `latin1`/`binary`, `ascii`, `hex`, `base64`; the two-byte families are
 outside the subset and refused as unknown. The write and append calls
 read the `flag` and `mode` options (Node's defaults `w`/`a` and
-`0o666`), `mkdirSync` the `mode` option, `cpSync` copies symlinks as
+`0o666`), `mkdirSync` the `mode` option. A flag is refused unless it is
+one of Node's spellings or a number of `O_*` bits in the kernel's range
+— never guessed (M26). The writes take the encodings as the reads do: a
+string is put in its encoding before it is written — `ascii` as
+`latin1`, `hex` and `base64` decoded as Node decodes them, leniently. A
+string third argument of `writeFileSync` and `appendFileSync` is the
+encoding, never a flag; `writeSync` takes it after the position; an
+array of bytes is written as it is, `cpSync` copies symlinks as
 links and directory modes as Node's does — it carries neither
 `dereference` nor `verbatimSymlinks` — and a directory without
 `recursive` answers Node's own `ERR_FS_EISDIR`. The blank

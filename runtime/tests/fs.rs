@@ -1547,3 +1547,174 @@ fn rm_force_ignores_a_missing_path() {
         "fs.rmSync(root + '/f.txt', {force: true}) === undefined",
     );
 }
+
+#[test]
+fn a_flag_node_does_not_spell_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a value error: no errno, no syscall, no path — and Node's message
+    let report = caught(&mut session, "fs.openSync(root + '/f', 'zz')");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.openSync(root + '/f', 'zz'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(message, "The argument 'flags' is invalid. Received 'zz'");
+    // nothing was opened for it
+    holds(&mut session, "fs.existsSync(root + '/f') === false");
+}
+
+#[test]
+fn the_flags_node_spells_open_as_it_says() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // every spelling Node takes: with the file there, or made by the flag
+    let taken = [
+        "r", "rs", "sr", "r+", "rs+", "sr+", "w", "w+", "a", "a+", "as", "sa", "as+", "sa+",
+    ];
+    let taken_new = ["wx", "xw", "wx+", "xw+", "ax", "xa", "ax+", "xa+"];
+    // and what Node says to the rest
+    let refused = ["w+x", "rx", "z", "x", "+", "", "R", "r++", "rw"];
+    for (i, flag) in taken.iter().enumerate() {
+        holds(
+            &mut session,
+            &format!(
+                "(function () {{ try {{ var p = root + '/taken-{i}'; fs.writeFileSync(p, 'x'); \
+                 var fd = fs.openSync(p, '{flag}'); fs.closeSync(fd); return true; }} \
+                 catch (e) {{ return e.code; }} }})() === true"
+            ),
+        );
+    }
+    for (i, flag) in taken_new.iter().enumerate() {
+        holds(
+            &mut session,
+            &format!(
+                "(function () {{ try {{ var fd = fs.openSync(root + '/new-{i}', '{flag}'); \
+                 fs.closeSync(fd); return true; }} catch (e) {{ return e.code; }} }})() === true"
+            ),
+        );
+    }
+    for (i, flag) in refused.iter().enumerate() {
+        let report = caught(
+            &mut session,
+            &format!("fs.openSync(root + '/refused-{i}', '{flag}')"),
+        );
+        assert_eq!(
+            report, "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined",
+            "'{flag}'"
+        );
+    }
+}
+
+#[test]
+fn a_number_of_flag_bits_out_of_the_kernel_s_range_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.openSync(root + '/f', 4294967296)");
+    assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|undefined|undefined");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.openSync(root + '/f', 4294967296); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        "The value of \"flags\" is out of range. It must be >= -2147483648 && <= 2147483647. Received 4294967296"
+    );
+    // nothing named is r: the argument absent, or null or undefined in its place
+    holds(
+        &mut session,
+        "(function () { fs.writeFileSync(root + '/f', 'x'); \
+         fs.closeSync(fs.openSync(root + '/f')); \
+         fs.closeSync(fs.openSync(root + '/f', null)); \
+         fs.closeSync(fs.openSync(root + '/f', undefined)); return true; })()",
+    );
+}
+
+#[test]
+fn a_write_puts_its_string_in_its_encoding() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the data, the encoding argument, and the bytes that must be written
+    let cases: [(&str, &str, &str); 16] = [
+        ("'hi'", "", "104,105"),
+        ("'a\\u00e9'", "'utf8'", "97,195,169"),
+        ("'a\\u00e9\\u20ac'", "'latin1'", "97,233,172"),
+        ("'a\\u00e9\\u20ac'", "'binary'", "97,233,172"),
+        ("'a\\u00e9\\u20ac'", "'ascii'", "97,233,172"),
+        ("'Nff/AEE='", "'base64'", "53,247,255,0,65"),
+        ("'Nff/AEE'", "'base64'", "53,247,255,0,65"),
+        ("'N!ff/AEE='", "'base64'", "53,247,255,0,65"),
+        ("'-_-_'", "'base64'", "251,255,191"),
+        ("'35f7ff0041'", "'hex'", "53,247,255,0,65"),
+        ("'35f7ff004'", "'hex'", "53,247,255,0"),
+        ("'35f7zz0041'", "'hex'", "53,247"),
+        ("'35 f7'", "'hex'", "53"),
+        ("'35f7'", "{encoding: 'hex'}", "53,247"),
+        ("'hi'", "{encoding: ''}", "104,105"),
+        // an array of bytes is written as it is, whatever the encoding
+        ("[0x35, 0xf7]", "'hex'", "53,247"),
+    ];
+    for (data, encoding, bytes) in cases {
+        let argument = if encoding.is_empty() {
+            String::new()
+        } else {
+            format!(", {encoding}")
+        };
+        let wrote = text(
+            &mut session,
+            &format!(
+                "(function () {{ fs.writeFileSync(root + '/w', {data}{argument}); \
+                 return fs.readFileSync(root + '/w').join(','); }})()"
+            ),
+        );
+        assert_eq!(wrote, bytes, "{data} in {encoding}");
+    }
+}
+
+#[test]
+fn an_encoding_that_is_not_one_is_refused_on_a_write() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let report = caught(&mut session, "fs.writeFileSync(root + '/w', 'hi', 'bogus')");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
+    // a string third argument is an encoding, never a flag
+    let report = caught(&mut session, "fs.writeFileSync(root + '/w', 'x', 'wx')");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
+    // and nothing was written
+    holds(&mut session, "fs.existsSync(root + '/w') === false");
+}
+
+#[test]
+fn write_sync_takes_its_encoding_after_the_position() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    let written = answer(
+        &mut session,
+        "(function () { var fd = fs.openSync(root + '/w', 'w'); \
+         var n = fs.writeSync(fd, '4142', undefined, 'hex'); fs.closeSync(fd); return n; })() === 2",
+    );
+    assert_eq!(written, YES);
+    let bytes = text(&mut session, "fs.readFileSync(root + '/w').join(',')");
+    assert_eq!(bytes, "65,66");
+}
