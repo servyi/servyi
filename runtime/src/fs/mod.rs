@@ -47,6 +47,7 @@ use vm::{
 };
 
 mod args;
+mod clone;
 mod copy;
 mod descriptors;
 mod errors;
@@ -158,7 +159,7 @@ pub(crate) const METHODS: [Entry; METHOD_COUNT] = [
 ];
 
 /// How many constants `fs.constants` carries.
-const CONSTANT_COUNT: usize = 22;
+const CONSTANT_COUNT: usize = 24;
 
 /// The constants, with Linux's values.
 const CONSTANTS: [(&str, i64); CONSTANT_COUNT] = [
@@ -175,6 +176,8 @@ const CONSTANTS: [(&str, i64); CONSTANT_COUNT] = [
     ("O_TRUNC", 512),
     ("O_APPEND", 1024),
     ("COPYFILE_EXCL", 1),
+    ("COPYFILE_FICLONE", 2),
+    ("COPYFILE_FICLONE_FORCE", 4),
     ("S_IRUSR", 256),
     ("S_IWUSR", 128),
     ("S_IXUSR", 64),
@@ -277,7 +280,9 @@ const DEFAULT_FILE_MODE: u32 = 0o666;
 /// The length a truncate asked without one, and the size nothing has.
 const NO_SIZE: i64 = 0;
 /// The one mode bit `copyFileSync` knows: refuse an existing target.
-const COPYFILE_EXCL: i64 = 1;
+const COPYFILE_EXCL: i32 = 1;
+/// A copy's mode when none is named.
+const NO_MODE: i32 = 0;
 
 /// The options a call reads by name.
 const WITH_FILE_TYPES_OPTION: &str = "withFileTypes";

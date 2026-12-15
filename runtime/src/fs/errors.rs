@@ -73,9 +73,10 @@ const ERRNO_WORDS: &[(i32, &str, &str)] = &[
     (libc::ENOSYS, "ENOSYS", "function not implemented"),
     (libc::ENOTEMPTY, "ENOTEMPTY", "directory not empty"),
     (libc::ELOOP, "ELOOP", "too many symbolic links encountered"),
+    // libuv's name for it, and node's: not the kernel's EOPNOTSUPP
     (
         libc::EOPNOTSUPP,
-        "EOPNOTSUPP",
+        "ENOTSUP",
         "operation not supported on socket",
     ),
 ];

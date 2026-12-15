@@ -73,6 +73,72 @@ copy('a file with COPYFILE_EXCL onto an existing path', t + '/f', t + '/g', { mo
 out('  the existing file was replaced: ' + (text(t + '/g') === 'old'));
 copy('a file with mode 4', t + '/f', t + '/g', { mode: 4 });
 
+// `copyFileSync` with a mode: the binding's own call
+var copyFile = function (label, src, dest, mode) {
+  try { fs.copyFileSync(src, dest, mode); out(label + ' => ok'); }
+  catch (e) { out(label + ' => ' + report(e, src, dest)); }
+};
+// --- the mode of a copy: the clone bits, `COPYFILE_FICLONE` and
+// `COPYFILE_FICLONE_FORCE`. What a filesystem makes of cloning is the
+// filesystem's: compared here on the same one, never expected
+t = tree();
+fs.writeFileSync(t + '/f', 'the content', { mode: 0o640 });
+var bits = [0, 1, 2, 3, 4, 5, 6, 7];
+for (var b = 0; b < bits.length; b++) {
+  var m = bits[b];
+  copyFile('copyFileSync(f, copy' + m + ', ' + m + ')', t + '/f', t + '/copy' + m, m);
+  out('  it holds the text: ' + (text(t + '/copy' + m) === 'the content') + ', with the mode: ' + (mode(t + '/copy' + m) === 0o640));
+}
+fs.writeFileSync(t + '/there', 'old');
+copyFile('copyFileSync(f, an existing file, 4)', t + '/f', t + '/there', 4);
+out('  the existing file: ' + (exists(t + '/there') ? (text(t + '/there') === 'the content' ? 'replaced' : 'kept') : 'gone'));
+fs.writeFileSync(t + '/there', 'old');
+copyFile('copyFileSync(f, an existing file, 2)', t + '/f', t + '/there', 2);
+out('  the existing file: ' + (exists(t + '/there') ? (text(t + '/there') === 'the content' ? 'replaced' : 'kept') : 'gone'));
+copyFile('copyFileSync(f, an existing file, 3)', t + '/f', t + '/there', 3);
+out('  the existing file: ' + (text(t + '/there') === 'the content' ? 'replaced' : 'kept'));
+fs.mkdirSync(t + '/adir');
+copyFile('copyFileSync(f, a directory, 4)', t + '/f', t + '/adir', 4);
+copyFile('copyFileSync(f, a directory, 2)', t + '/f', t + '/adir', 2);
+copyFile('copyFileSync(f, absent/a, 4)', t + '/f', t + '/absent/a', 4);
+copyFile('copyFileSync(absent, a, 4)', t + '/absent', t + '/a', 4);
+fs.writeFileSync(t + '/file', 'x');
+copyFile('copyFileSync(f, a file as the parent, 4)', t + '/f', t + '/file/inside', 4);
+copy('cpSync(f, c2, {mode: 2})', t + '/f', t + '/c2', { mode: 2 });
+out('  c2: ' + (exists(t + '/c2') ? (text(t + '/c2') === 'the content' && mode(t + '/c2') === 0o640 ? 'made' : 'made wrong') : 'nothing'));
+copy('cpSync(f, c4, {mode: 4})', t + '/f', t + '/c4', { mode: 4 });
+out('  c4: ' + (exists(t + '/c4') ? (text(t + '/c4') === 'the content' && mode(t + '/c4') === 0o640 ? 'made' : 'made wrong') : 'nothing'));
+copy('cpSync(f, c4, {mode: 4, force: false})', t + '/f', t + '/c4', { mode: 4, force: false });
+fs.writeFileSync(t + '/over', 'old');
+copy('cpSync(f, over, {mode: 4}) (existing, force on)', t + '/f', t + '/over', { mode: 4 });
+out('  over: ' + (exists(t + '/over') ? (text(t + '/over') === 'the content' ? 'replaced' : 'kept') : 'gone'));
+fs.writeFileSync(t + '/over', 'old');
+copy('cpSync(f, over, {mode: 4, force: false})', t + '/f', t + '/over', { mode: 4, force: false });
+out('  over: ' + (text(t + '/over') === 'old' ? 'kept' : 'something else'));
+copy('cpSync(f, over, {mode: 3}) (existing, force on)', t + '/f', t + '/over', { mode: 3 });
+out('  over: ' + (text(t + '/over') === 'the content' ? 'replaced' : 'kept'));
+fs.mkdirSync(t + '/d'); fs.writeFileSync(t + '/d/x', 'xx', { mode: 0o600 });
+copy('cpSync(d, dc, {recursive: true, mode: 4})', t + '/d', t + '/dc', { recursive: true, mode: 4 });
+out('  dc/x: ' + (exists(t + '/dc/x') ? (mode(t + '/dc/x') === 0o600 ? 'made' : 'made wrong') : 'nothing'));
+copy('cpSync(d, dfc, {recursive: true, mode: 4, filter: function () { return true; }})', t + '/d', t + '/dfc', { recursive: true, mode: 4, filter: function () { return true; } });
+out('  dfc/x: ' + (exists(t + '/dfc/x') ? (mode(t + '/dfc/x') === 0o600 ? 'made' : 'made wrong') : 'nothing'));
+out('the constants: ' + fs.constants.COPYFILE_FICLONE + ' ' + fs.constants.COPYFILE_FICLONE_FORCE);
+// a link for a destination: the copy goes through it, as node's does —
+// the file it points at is overwritten and takes the source's mode —
+// and a forced clone that fails removes the link
+var renewed = function () { fs.rmSync(t + '/linkdest', { force: true }); fs.writeFileSync(t + '/precious', 'THE TARGET', { mode: 0o600 }); fs.symlinkSync(t + '/precious', t + '/linkdest'); };
+var quoted = function (x) { return "'" + x + "'"; };
+var theLink = function () { return 'the link is ' + (link(t + '/linkdest') ? 'a link' : (exists(t + '/linkdest') ? 'a file' : 'gone')) + ', the file it pointed at holds ' + quoted(text(t + '/precious')) + ' with the mode ' + mode(t + '/precious'); };
+renewed();
+copyFile('copyFileSync(f, a link to another file, 0)', t + '/f', t + '/linkdest', 0);
+out('  ' + theLink());
+renewed();
+copyFile('copyFileSync(f, a link to another file, 2)', t + '/f', t + '/linkdest', 2);
+out('  ' + theLink());
+renewed();
+copyFile('copyFileSync(f, a link to another file, 4)', t + '/f', t + '/linkdest', 4);
+out('  ' + theLink());
+
 // --- a directory
 t = tree();
 fs.mkdirSync(t + '/src'); fs.mkdirSync(t + '/src/sub', { mode: 0o750 });

@@ -106,6 +106,7 @@ one of its variants there; see M11.
 | M29 | **A descriptor stands in a path's place** for `readFileSync`, `writeFileSync` and `appendFileSync`: an int32's integer names an open file, read or written where it sits and left after. A read names `fstat` for a number that is no file's and `read` with `utf8`; a negative one is out of range off that path and reaches the kernel on it. The flag and the mode are not looked at through a descriptor — save on Node's `utf8` path, which checks them and uses neither; a write with no encoding named is on it, for `utf8` is its default. **Two behaviours of node are not carried:** on a closed descriptor its `utf8` path answers `''` and leaves the number open again — and under some earlier state aborts the process on an assertion in `ReadFileUtf8` (seen twice, 2026-12-15) — and `openSync` aborts on a mode at or past 2^31. This runtime answers `EBADF` and takes the mode. | `descriptor_path.js`; `runtime/tests/fs.rs` |
 | M30 | **A `Stats` number is a double, made by the engine.** A small integer in the engine is 63 bits wide (`Smi::MAX`, `vm_core/src/value.rs`), and a time far in the future is more milliseconds than that: on the filesystem of the machine this was found on, `utimesSync(f, 1e17, 1e17)` then `statSync(f)` asserted in the engine — the field was a `Smi::new` of a cast that saturates. (What a filesystem keeps of so far a time is the filesystem's: another clamps it, and the suite compares that answer rather than expecting one.) Every number field of a `Stats`, a `StatFs` and an error now goes through `Heap::new_number`, a small integer where it is one and a boxed float otherwise; the milliseconds keep the fraction node keeps, `sec * 1000 + nsec / 1e6`. | the unit test of `runtime/src/fs/objects.rs`, at the number itself; `runtime/tests/fs.rs` for the fraction; the engine's `vm_core/src/value.rs`, `heap.rs` |
 | M31 | **`cpSync` takes all of node's options, as its `cp-sync.js` has them.** `force` is on unless turned off, so a destination that is there is overwritten; a directory by a file, or a file by a directory, is refused in node's own codes (`ERR_FS_CP_NON_DIR_TO_DIR`, `ERR_FS_CP_DIR_TO_NON_DIR`); `errorOnExist` with `force` off is `ERR_FS_CP_EEXIST`, whose errno is 17, un-negated; a path onto itself or into its own subtree is `ERR_FS_CP_EINVAL`. The destination's missing parents are made. A link's target is made absolute unless `verbatimSymlinks`; a link is never overwritten by another link's copy where the destination is no link (the kernel's `EEXIST`) and is replaced where it is. `dereference` follows at the top of the copy and, with a `filter`, below it — without one, the links below a directory stay links. `preserveTimestamps` keeps the files' times and, with a filter, the directories' own. A `filter` is asked for the source and for everything below a directory, before anything is read; what it throws is what the script catches. | `copy_options.js`; `runtime/src/fs/copy.rs`; `runtime/tests/fs.rs` |
+| M32 | **A copy's mode is honoured: the clone bits.** `copyFileSync`'s mode is `COPYFILE_EXCL` (1), `COPYFILE_FICLONE` (2), `COPYFILE_FICLONE_FORCE` (4), and the three constants are installed. With a clone bit the copy is Linux's `FICLONE` (`runtime/src/fs/clone.rs`); where the filesystem cannot clone — tmpfs, and the runner CI uses — the forced one fails `ENOTSUP` (`syscall: 'copyfile'`, both paths on the error) and the other is made as a copy of the bytes; across filesystems both fail `EXDEV`. An existing destination is refused first where the mode is exclusive and removed first where it is not, so a forced clone that fails leaves nothing there. `cpSync` carries the mode to one file's copy, naming `cp` where the destination was there and `copyfile` where it was not, makes nothing of the exclusive bit, and nothing of the mode below a directory unless a filter is given — node's own two paths. Found by CI: the case said `ok` where CI's filesystem had answered node `ENOTSUP`. | `copy_options.js`, compared on tmpfs and on a filesystem that clones, 186 lines each; `runtime/tests/fs.rs` |
 
 **What this means for the design.**
 
@@ -396,9 +397,9 @@ string is put in its encoding before it is written — `ascii` as
 `latin1`, `hex` and `base64` decoded as Node decodes them, leniently. A
 string third argument of `writeFileSync` and `appendFileSync` is the
 encoding, never a flag; `writeSync` takes it after the position; an
-array of bytes is written as it is, and `cpSync` takes all of Node's
-options (M31) — a directory without `recursive` answers Node's own
-`ERR_FS_EISDIR`. The blank
+array of bytes is written as it is, a copy's mode carries Node's clone
+bits (M32), and `cpSync` takes all of Node's options (M31) — a
+directory without `recursive` answers Node's own `ERR_FS_EISDIR`. The blank
 `fs.Stats()`/`fs.Dirent()` answer `undefined` fields with working
 methods, as Node's blanks do. A failed call throws an error object with Node's
 properties: `code`, `errno` (libuv's negative numbering), `syscall`,
@@ -425,8 +426,12 @@ whole-file calls (M29). The digits of a `hex` or `base64` text are read
 off its low bytes, as `latin1` writes them. *A number in a range
 message is separated only past an unsigned int's width, and never in
 one Node builds outside its JavaScript* (M28). The `Stats` fields are
-doubles made by the engine (M30). One engine defect is worked around in
-the suite and filed upstream: an unpaired surrogate written as a
+doubles made by the engine (M30). *A copy's mode is honoured* (M32):
+with a clone bit the copy is Linux's `FICLONE`, and where the
+filesystem cannot clone the forced one fails `ENOTSUP` — what a
+filesystem makes of it is the filesystem's, so the suite compares that
+answer and the unit test asks the kernel. One engine defect is worked
+around in the suite and filed upstream: an unpaired surrogate written as a
 literal is misread
 ([`TriedAngle/KetteVM#119`](https://github.com/TriedAngle/KetteVM/issues/119)),
 so the encodings case builds such a string from bytes.

@@ -22,6 +22,7 @@ use vm::{
 };
 
 use super::args::{dest_argument, option, own_flag, own_flag_or, own_options, path, Place};
+use super::clone;
 use super::errors::{
     cannot_copy_pipe, cannot_overwrite_directory, cannot_overwrite_file, copy_into_itself,
     copy_link_into_itself, copy_over_link_into_itself, copy_same, copy_target_exists,
@@ -41,6 +42,8 @@ pub(super) struct CopyOptions<'s> {
     preserve_timestamps: bool,
     recursive: bool,
     verbatim_symlinks: bool,
+    /// The `COPYFILE_*` bits the script gave.
+    mode: i32,
     /// The filter the script gave, rooted for as long as the copy runs.
     filter: Option<Handle<'s, Object>>,
 }
@@ -188,7 +191,7 @@ fn options<'f, 's>(
         PRESERVE_TIMESTAMPS_OPTION,
     )?;
     let recursive = own_flag(vm, heap, state, args, THIRD_ARGUMENT, RECURSIVE_OPTION)?;
-    mode_option(vm, heap, state, args, THIRD_ARGUMENT)?;
+    let mode = mode_option(vm, heap, state, args, THIRD_ARGUMENT)?;
     if dereference && verbatim_symlinks {
         return Err(incompatible_options(DEREFERENCE_OPTION, VERBATIM_SYMLINKS_OPTION).into());
     }
@@ -200,19 +203,21 @@ fn options<'f, 's>(
         preserve_timestamps,
         recursive,
         verbatim_symlinks,
+        mode,
         filter,
     })
 }
 
 /// The `mode` of a `cpSync`: a whole number of the `COPYFILE_*` bits,
-/// named as the argument in an error, as Node names it.
+/// named as the argument in an error, as Node names it. Nothing named
+/// is none of them.
 fn mode_option(
     vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
     args: &Args,
     index: usize,
-) -> Result<(), FsError> {
+) -> Result<i32, Stopped> {
     option(
         vm,
         heap,
@@ -221,7 +226,7 @@ fn mode_option(
         Place::own(index, MODE_OPTION),
         |heap, state, rooted| match values::kind(heap, rooted.as_tagged(heap)) {
             // nothing named is the default
-            Kind::Undefined | Kind::Null => Ok(()),
+            Kind::Undefined | Kind::Null => Ok(None),
             Kind::Number => {
                 let number = rooted.as_tagged(heap).as_number(heap).unwrap_or_default();
                 let shown = values::number_text(number, true);
@@ -235,7 +240,7 @@ fn mode_option(
                         &shown,
                     ));
                 }
-                Ok(())
+                Ok(Some(number as i32))
             }
             _ => Err(not_a(
                 ARGUMENT_MODE,
@@ -245,7 +250,8 @@ fn mode_option(
         },
     )?
     .transpose()
-    .map(|_checked| ())
+    .map(|found| found.flatten().unwrap_or(NO_MODE))
+    .map_err(Stopped::from)
 }
 
 /// The `filter` of a `cpSync`: a function, where the options name one —
@@ -298,7 +304,15 @@ fn copy(
     make_parents(dest, dest_there.is_none())?;
     // the source as the options see it: followed, with `dereference`
     let followed = options.dereference;
-    take(&mut tools, src, dest, options, dest_there, followed)
+    take(
+        &mut tools,
+        src,
+        dest,
+        options,
+        dest_there,
+        followed,
+        options.mode,
+    )
 }
 
 /// Whether the filter lets `src` be copied onto `dest`. With no filter,
@@ -434,7 +448,8 @@ fn make_parents(dest: &str, dest_is_missing: bool) -> Result<(), Stopped> {
 /// `dest`. `follow` says whether a link is taken as what it leads to;
 /// the top of the copy follows the options, and so does everything
 /// below when a filter is given, but without one the entries below are
-/// taken as they stand, a link as a link.
+/// taken as they stand, a link as a link. `mode` is the copy's mode for
+/// the entry, as far as node makes anything of it.
 fn take(
     tools: &mut Tools<'_, '_>,
     src: &str,
@@ -442,6 +457,7 @@ fn take(
     options: &CopyOptions<'_>,
     dest_there: Option<Metadata>,
     follow: bool,
+    mode: i32,
 ) -> Result<(), Stopped> {
     let src_there = look(src, follow).map_err(|(error, syscall)| system(error, syscall, src))?;
     let Some(src_metadata) = src_there else {
@@ -458,7 +474,7 @@ fn take(
         return link(src, dest, options, dest_there);
     }
     if src_metadata.is_file() {
-        return file(src, dest, options, dest_there);
+        return file(src, dest, options, dest_there, mode);
     }
     // what is neither: a pipe, a socket — Node's own refusal
     Err(Stopped::Named(cannot_copy_pipe(dest)))
@@ -473,6 +489,7 @@ fn file(
     dest: &str,
     options: &CopyOptions<'_>,
     dest_there: Option<Metadata>,
+    mode: i32,
 ) -> Result<(), Stopped> {
     if let Some(dest_metadata) = &dest_there {
         if dest_metadata.is_dir() {
@@ -485,8 +502,31 @@ fn file(
             return Ok(());
         }
     }
-    let _copied =
-        std::fs::copy(src, dest).map_err(|error| between(error, SYS_COPYFILE, src, dest))?;
+    let copied = if mode & clone::CLONE_BITS != 0 {
+        // the exclusive bit is nothing here: node's copy of one file onto
+        // another writes over what is there, whatever it says. A
+        // destination that was there is written over by the path that
+        // names `cp`; a new one by `copyFileSync`
+        clone::copy(src, dest, false, mode & clone::COPYFILE_FICLONE_FORCE != 0)
+            .map(|_shared| ())
+            .map_err(|error| {
+                between(
+                    error,
+                    if dest_there.is_some() {
+                        SYS_CP
+                    } else {
+                        SYS_COPYFILE
+                    },
+                    src,
+                    dest,
+                )
+            })
+    } else {
+        std::fs::copy(src, dest)
+            .map(|_copied| ())
+            .map_err(|error| between(error, SYS_COPYFILE, src, dest))
+    };
+    copied?;
     if options.preserve_timestamps {
         keep_times(src, dest)?;
     }
@@ -538,11 +578,21 @@ fn directory(
             }
             let below = look(&onto, options.dereference)
                 .map_err(|(error, syscall)| system(error, syscall, &onto))?;
-            take(tools, &from, &onto, options, below, options.dereference)?;
+            take(
+                tools,
+                &from,
+                &onto,
+                options,
+                below,
+                options.dereference,
+                options.mode,
+            )?;
         } else {
             let below =
                 look(&onto, false).map_err(|(error, syscall)| system(error, syscall, &onto))?;
-            take(tools, &from, &onto, options, below, false)?;
+            // without a filter node copies a tree by its own fast path,
+            // which makes nothing of the mode
+            take(tools, &from, &onto, options, below, false, NO_MODE)?;
         }
     }
     // on the slow path a directory's own times are kept too; the fast

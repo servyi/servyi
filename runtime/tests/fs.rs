@@ -2420,3 +2420,78 @@ fn a_mode_a_link_type_and_an_access_mode_are_checked_first() {
         "(function () { fs.truncateSync(root + '/f', -5); return fs.statSync(root + '/f').size === 0; })()",
     );
 }
+
+#[test]
+fn a_copy_asks_the_filesystem_to_clone_as_its_mode_says() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+    std::fs::write(dir.path().join("f"), "the content").expect("the file is written");
+    std::fs::set_permissions(
+        dir.path().join("f"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o640),
+    )
+    .expect("the mode is set");
+
+    // whether this filesystem clones is its own: asked through the call,
+    // as node's rule depends on the answer
+    let clones = answer(
+        &mut session,
+        "(function () { try { fs.copyFileSync(root + '/f', root + '/ask', 4); return 1; } catch (e) { return 0; } })()",
+    ) == YES;
+    if clones {
+        holds(
+            &mut session,
+            "fs.readFileSync(root + '/ask', 'utf8') === 'the content' && (fs.statSync(root + '/ask').mode & 0o777) === 0o640",
+        );
+    } else {
+        // where it cannot, the forced clone is refused in node's words, and
+        // nothing is left behind
+        assert_eq!(
+            caught(
+                &mut session,
+                "fs.copyFileSync(root + '/f', root + '/ask', 4)"
+            ),
+            format!("ENOTSUP|-95|copyfile|{}/f", dir.path_string())
+        );
+        holds(&mut session, "fs.existsSync(root + '/ask') === false");
+    }
+    // the clone that may fall back is a copy on any filesystem
+    holds(
+        &mut session,
+        "(function () { fs.copyFileSync(root + '/f', root + '/may', 2); \
+         return fs.readFileSync(root + '/may', 'utf8') === 'the content' && \
+         (fs.statSync(root + '/may').mode & 0o777) === 0o640; })()",
+    );
+    // exclusive is seen to first, whatever else the mode asks
+    session
+        .eval("fs.writeFileSync(root + '/there', 'old');")
+        .expect("the existing file is written");
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.copyFileSync(root + '/f', root + '/there', 3)"
+        ),
+        format!("EEXIST|-17|copyfile|{}/f", dir.path_string())
+    );
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/there', 'utf8') === 'old'",
+    );
+    // a directory is no destination
+    session
+        .eval("fs.mkdirSync(root + '/adir');")
+        .expect("the directory is made");
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.copyFileSync(root + '/f', root + '/adir', 4)"
+        ),
+        format!("EISDIR|-21|copyfile|{}/f", dir.path_string())
+    );
+    // the bits are named
+    holds(
+        &mut session,
+        "fs.constants.COPYFILE_FICLONE === 2 && fs.constants.COPYFILE_FICLONE_FORCE === 4",
+    );
+}

@@ -19,6 +19,7 @@ use super::args::{
     own_options, own_recursive, own_retry_delay, path, path_argument, text, times, Encoding,
     Target, Text,
 };
+use super::clone;
 pub(super) use super::copy::cp;
 use super::errors::{
     both_paths, directory_refused_by_rm, errno_of, from_errno, from_errno_without_path, io_error,
@@ -173,8 +174,9 @@ pub(super) fn chown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
 }
 
 /// `copyFileSync(src, dest[, mode])`: `COPYFILE_EXCL` refuses to
-/// overwrite. The paths are named as Node names them, and the mode is
-/// the binding's own.
+/// overwrite; `COPYFILE_FICLONE` and `COPYFILE_FICLONE_FORCE` ask for a
+/// copy that shares its data (`clone.rs`). The paths are named as Node
+/// names them, and the mode is the binding's own.
 pub(super) fn copy_file<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -195,7 +197,7 @@ pub(super) fn copy_file<'a>(
         Ok(mode) => mode,
         Err(error) => return throw(vm, heap, state, error),
     };
-    if i64::from(mode) & COPYFILE_EXCL != 0 && Path::new(&dest).exists() {
+    if mode & COPYFILE_EXCL != 0 && Path::new(&dest).exists() {
         return throw(
             vm,
             heap,
@@ -203,8 +205,20 @@ pub(super) fn copy_file<'a>(
             both_paths(libc::EEXIST, SYS_COPYFILE, &src, &dest),
         );
     }
-    match std::fs::copy(&src, &dest) {
-        Ok(_copied) => undefined(vm, heap),
+    let copied = if mode & clone::CLONE_BITS != 0 {
+        // the exclusive bit is seen to above
+        clone::copy(
+            &src,
+            &dest,
+            false,
+            mode & clone::COPYFILE_FICLONE_FORCE != 0,
+        )
+        .map(|_shared| ())
+    } else {
+        std::fs::copy(&src, &dest).map(|_copied| ())
+    };
+    match copied {
+        Ok(()) => undefined(vm, heap),
         Err(e) => throw(vm, heap, state, io_error_to(e, SYS_COPYFILE, &src, &dest)),
     }
 }
