@@ -167,6 +167,63 @@ fn cases() -> Vec<(String, String)> {
     found
 }
 
+/// The one case that reads files of bytes finds them made here, by the
+/// harness — never by the `fs` under test, so that a wrong write cannot
+/// prepare the ground for a wrong read.
+const SEEDED_CASE: &str = "encodings_bytes";
+/// Where the harness puts them, under the case's root.
+const SEEDED_DIR: &str = "seed";
+
+/// The lengths of the files of bytes: every base64 group shape from
+/// the empty file up to here, then sizes around the powers of two, and
+/// one of several pages.
+const EVERY_SHAPE_THROUGH: usize = 67;
+const LARGER_LENGTHS: [usize; 5] = [255, 256, 257, 1000, 4096];
+/// The byte values, in number.
+const BYTE_VALUES: usize = 256;
+/// A UTF-8 text with one-, two-, three- and four-byte characters, whose
+/// bytes the `text` pattern repeats.
+const TEXT: &str = "aé€𝄞日\n\"\\ z";
+
+/// Bytes without a pattern, the same ones every time: an xorshift.
+struct Scrambled(u64);
+
+impl Scrambled {
+    fn next_byte(&mut self) -> u8 {
+        self.0 ^= self.0 << SHIFT_A;
+        self.0 ^= self.0 >> SHIFT_B;
+        self.0 ^= self.0 << SHIFT_C;
+        (self.0 >> SHIFT_OUT) as u8
+    }
+}
+const SHIFT_A: u32 = 13;
+const SHIFT_B: u32 = 7;
+const SHIFT_C: u32 = 17;
+const SHIFT_OUT: u32 = 33;
+const SCRAMBLED_START: u64 = 0x2545_f491_4f6c_dd1d;
+
+/// Make the files of bytes the seeded case reads, under `root/seed/`:
+/// for every length three patterns — the byte values in order, bytes
+/// without a pattern, and the text's bytes cut where the length falls
+/// (so that its last character may be an incomplete one).
+fn seed(root: &Path) {
+    let dir = root.join(SEEDED_DIR);
+    std::fs::create_dir_all(&dir).expect("the seeded directory");
+    let text = TEXT.as_bytes();
+    let mut lengths: Vec<usize> = (0..=EVERY_SHAPE_THROUGH).collect();
+    lengths.extend(LARGER_LENGTHS);
+    for length in lengths {
+        let ordered: Vec<u8> = (0..length).map(|i| (i % BYTE_VALUES) as u8).collect();
+        let mut scrambled = Scrambled(SCRAMBLED_START);
+        let random: Vec<u8> = (0..length).map(|_| scrambled.next_byte()).collect();
+        let cut: Vec<u8> = (0..length).map(|i| text[i % text.len()]).collect();
+        for (pattern, bytes) in [("cycling", ordered), ("random", random), ("text", cut)] {
+            let file = dir.join(format!("{pattern}-{length}.bin"));
+            std::fs::write(&file, bytes).expect("a file of bytes is written");
+        }
+    }
+}
+
 /// One case's two scratch directories: the sides never share state.
 fn scratch(name: &str) -> (tempfile::TempDir, tempfile::TempDir) {
     let base = std::env::temp_dir();
@@ -197,6 +254,10 @@ fn every_case_answers_what_node_answers() {
         let our_root = our_dir.path().join("root");
         std::fs::create_dir_all(&node_root).expect("node's scratch is made");
         std::fs::create_dir_all(&our_root).expect("the engine's scratch is made");
+        if name == SEEDED_CASE {
+            seed(&node_root);
+            seed(&our_root);
+        }
 
         let expected = node_answer(&case, &node_root);
         match our_answer(&case, &our_root) {
