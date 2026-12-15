@@ -10,16 +10,56 @@ use vm::{Heap, Tagged, ThreadState, Value, VM};
 use super::objects::{plain_object, set_number, set_string};
 use super::*;
 
-/// An error as Node throws it (#24): `code`, `errno`, `syscall`, `path`
-/// — and `dest` for a copy or a rename.
+/// An error as Node throws it (#24): its code and its message always;
+/// for a failure of the system an `errno`, the `syscall` and the path;
+/// for a copy or a rename the second path too, as `dest`. A field is
+/// set only when there is one — Node leaves the others off the object.
+///
+/// Built in two steps: [`FsError::new`] sets the two fields every error
+/// has, and the methods after it each set one more, called on demand.
+/// The fields are private, so that is the only way in: an error without
+/// a path has none, not an empty one.
 pub(super) struct FsError {
-    pub(super) code: &'static str,
-    pub(super) errno: Option<i64>,
-    pub(super) syscall: &'static str,
-    pub(super) path: String,
-    pub(super) dest: Option<String>,
-    /// Node's message, built by the maker of the error.
-    pub(super) message: String,
+    code: &'static str,
+    message: String,
+    errno: Option<i64>,
+    syscall: Option<&'static str>,
+    path: Option<String>,
+    dest: Option<String>,
+}
+
+impl FsError {
+    /// The fields every error has: the code, and Node's message. A
+    /// type or value error is complete here — it carries no `errno`,
+    /// no `syscall` and no path.
+    pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            errno: None,
+            syscall: None,
+            path: None,
+            dest: None,
+        }
+    }
+
+    /// The kernel's `errno`, numbered as libuv numbers it: negated.
+    fn errno(mut self, errno: i32) -> Self {
+        self.errno = Some(-i64::from(errno));
+        self
+    }
+
+    /// The call that failed.
+    pub(super) fn syscall(mut self, syscall: &'static str) -> Self {
+        self.syscall = Some(syscall);
+        self
+    }
+
+    /// A path the error names. An empty path is a path: it is kept.
+    pub(super) fn path(mut self, path: &str) -> Self {
+        self.path = Some(path.to_string());
+        self
+    }
 }
 
 /// An `errno` Node names, with its message — one table, the kernel's
@@ -66,136 +106,125 @@ pub(super) fn last_errno() -> i32 {
         .unwrap_or(NO_ERRNO)
 }
 
-/// An `errno` as Node names it, with libuv's negative numbering and
-/// Node's message.
-pub(super) fn from_errno(errno: i32, syscall: &'static str, path: &str) -> FsError {
+/// A failure of the system: the kernel's `errno` at `syscall`, made on
+/// `path` — and, for a rename or a copy, to `dest`. Node's message names
+/// the paths it puts on the object: `ENOENT: no such file or directory,
+/// open 'x'`, and with a second path `-> 'y'`.
+///
+/// An empty path is left off the object and out of the message: Node
+/// does that itself. For `fs.readFileSync('')` it answers `ENOENT` with
+/// no `path`, and the message `ENOENT: no such file or directory, open`.
+fn failure(errno: i32, syscall: &'static str, path: Option<&str>, dest: Option<&str>) -> FsError {
     let (code, reason) = errno_words(errno);
-    FsError {
-        code,
-        errno: Some(-i64::from(errno)),
-        syscall,
-        path: path.to_string(),
-        dest: None,
-        message: format!("{code}: {reason}, {syscall} '{path}'"),
+    let mut error = FsError::new(code, format!("{code}: {reason}, {syscall}"))
+        .errno(errno)
+        .syscall(syscall);
+    if let Some(path) = path.filter(|path| !path.is_empty()) {
+        error.message.push_str(&format!(" '{path}'"));
+        error.path = Some(path.to_string());
     }
+    if let Some(dest) = dest.filter(|dest| !dest.is_empty()) {
+        error.message.push_str(&format!(" -> '{dest}'"));
+        error.dest = Some(dest.to_string());
+    }
+    error
+}
+
+/// An `errno` as Node names it, at `syscall` on `path`.
+pub(super) fn from_errno(errno: i32, syscall: &'static str, path: &str) -> FsError {
+    failure(errno, syscall, Some(path), None)
+}
+
+/// An `errno` as Node names it, for a call that has no path: a
+/// descriptor's, or a directory read.
+pub(super) fn from_errno_without_path(errno: i32, syscall: &'static str) -> FsError {
+    failure(errno, syscall, None, None)
+}
+
+/// An `errno` as Node names it, for a call with two paths.
+pub(super) fn both_paths(errno: i32, syscall: &'static str, path: &str, dest: &str) -> FsError {
+    failure(errno, syscall, Some(path), Some(dest))
+}
+
+/// A bad descriptor, as Node reports one: no path, and no number in the
+/// message — `EBADF: bad file descriptor, close`.
+pub(super) fn bad_fd(syscall: &'static str) -> FsError {
+    failure(libc::EBADF, syscall, None, None)
+}
+
+/// The errno of an I/O failure: the kernel's, or the nearest for an
+/// error of std's that carries none.
+fn nearest_errno(error: &io::Error) -> i32 {
+    error.raw_os_error().unwrap_or(match error.kind() {
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        io::ErrorKind::AlreadyExists => libc::EEXIST,
+        _ => NO_ERRNO,
+    })
 }
 
 /// An I/O failure at `syscall` on `path`, as Node reports it.
 pub(super) fn io_error(error: io::Error, syscall: &'static str, path: &str) -> FsError {
-    match error.raw_os_error() {
-        Some(errno) => from_errno(errno, syscall, path),
-        None => {
-            // a std error without an errno: the closest Node has
-            let errno = match error.kind() {
-                io::ErrorKind::NotFound => libc::ENOENT,
-                io::ErrorKind::PermissionDenied => libc::EACCES,
-                io::ErrorKind::AlreadyExists => libc::EEXIST,
-                _ => NO_ERRNO,
-            };
-            from_errno(errno, syscall, path)
-        }
-    }
+    failure(nearest_errno(&error), syscall, Some(path), None)
 }
 
-/// A bad descriptor, as Node reports one: no path, the descriptor in
-/// the message.
-pub(super) fn bad_fd(fd: i64, syscall: &'static str) -> FsError {
-    FsError {
-        code: BAD_DESCRIPTOR_CODE,
-        errno: Some(-i64::from(libc::EBADF)),
-        syscall,
-        path: String::new(),
-        dest: None,
-        message: format!("EBADF: bad file descriptor, {syscall} {fd}"),
-    }
-}
-
-/// An error for two paths, Node's message shape.
-pub(super) fn both_paths(errno: i32, syscall: &'static str, path: &str, dest: &str) -> FsError {
-    let (code, reason) = errno_words(errno);
-    FsError {
-        code,
-        errno: Some(-i64::from(errno)),
-        syscall,
-        path: path.to_string(),
-        dest: Some(dest.to_string()),
-        message: format!("{code}: {reason}, {syscall} '{path}' -> '{dest}'"),
-    }
-}
-
-/// The `dest` property on an error.
-pub(super) fn with_dest(mut error: FsError, dest: &str) -> FsError {
-    error.dest = Some(dest.to_string());
-    error
+/// An I/O failure at `syscall` from `path` to `dest`, as Node reports it.
+pub(super) fn io_error_to(
+    error: io::Error,
+    syscall: &'static str,
+    path: &str,
+    dest: &str,
+) -> FsError {
+    failure(nearest_errno(&error), syscall, Some(path), Some(dest))
 }
 
 /// The data argument was neither a string nor an array of numbers.
 pub(super) fn not_data() -> FsError {
-    FsError {
-        code: INVALID_ARG_CODE,
-        errno: None,
-        syscall: SYS_WRITE,
-        path: String::new(),
-        dest: None,
-        message: format!(
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!(
             "The {:?} argument must be of type string or an array of numbers",
             ARGUMENT_DATA
         ),
-    }
+    )
 }
 
 /// A path argument that is not a string, as Node reports it.
 pub(super) fn not_a_path(what: &str) -> FsError {
-    FsError {
-        code: INVALID_ARG_CODE,
-        errno: None,
-        syscall: SYS_OPEN,
-        path: String::new(),
-        dest: None,
-        message: format!("The {what:?} argument must be of type string"),
-    }
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!("The {what:?} argument must be of type string"),
+    )
 }
 
 /// A numeric argument that is not a number, as Node reports it.
 pub(super) fn not_a_number(what: &str) -> FsError {
-    FsError {
-        code: INVALID_ARG_CODE,
-        errno: None,
-        syscall: SYS_OPEN,
-        path: String::new(),
-        dest: None,
-        message: format!("The {what:?} argument must be of type number"),
-    }
+    FsError::new(
+        INVALID_ARG_CODE,
+        format!("The {what:?} argument must be of type number"),
+    )
 }
 
 /// A path with a null byte in it, as Node reports one: no syscall was
 /// reached.
 pub(super) fn null_byte_path(what: &str, path: &str) -> FsError {
-    FsError {
-        code: INVALID_ARG_VALUE_CODE,
-        errno: None,
-        syscall: SYS_OPEN,
-        path: String::new(),
-        dest: None,
-        message: format!(
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!(
             "The argument '{what}' must be a string or Uint8Array \
              without null bytes. Received '{path}'"
         ),
-    }
+    )
 }
 
 /// An `encoding` that is not one, as Node reports one — the wording
 /// Node 20+ fixed into place (Node 18 had it inverted; a number is
 /// received bare, a name quoted).
 pub(super) fn invalid_encoding(received: &str) -> FsError {
-    FsError {
-        code: INVALID_ARG_VALUE_CODE,
-        errno: None,
-        syscall: SYS_OPEN,
-        path: String::new(),
-        dest: None,
-        message: format!("The argument 'encoding' is invalid encoding. Received {received}"),
-    }
+    FsError::new(
+        INVALID_ARG_VALUE_CODE,
+        format!("The argument 'encoding' is invalid encoding. Received {received}"),
+    )
 }
 
 /// Whether a `uid`/`gid` is out of the kernel's range; the error to
@@ -206,38 +235,18 @@ pub(super) fn id_error(what: &str, value: i64) -> Option<FsError> {
 
 /// A `uid` or `gid` out of the kernel's range, as Node reports one.
 pub(super) fn out_of_range_id(what: &str, value: i64) -> FsError {
-    FsError {
-        code: OUT_OF_RANGE_CODE,
-        errno: None,
-        syscall: SYS_OPEN,
-        path: String::new(),
-        dest: None,
-        message: format!(
+    FsError::new(
+        OUT_OF_RANGE_CODE,
+        format!(
             "The value of \"{what}\" is out of range. \
              It must be >= {UNCHANGED_ID} && <= {ID_LIMIT}. Received {value}"
         ),
-    }
+    )
 }
 
 /// An I/O failure's errno, for the errors that build from one.
 pub(super) fn errno_of(e: &io::Error) -> i32 {
-    e.raw_os_error().unwrap_or(NO_ERRNO)
-}
-
-/// An `errno` as Node names it, for the failures that carry no path.
-pub(super) fn from_errno_without_path(errno: i32, syscall: &'static str) -> FsError {
-    FsError {
-        code: errno_words(errno).0,
-        errno: Some(-i64::from(errno)),
-        syscall,
-        path: String::new(),
-        dest: None,
-        message: format!(
-            "{}: {}, {syscall}",
-            errno_words(errno).0,
-            errno_words(errno).1
-        ),
-    }
+    nearest_errno(e)
 }
 
 /// Throw `error` into the script: the error object becomes the
@@ -255,9 +264,11 @@ pub(super) fn throw<'a>(
         if let Some(errno) = error.errno {
             set_number(vm, heap, &scope, object, ERRNO_PROPERTY, errno);
         }
-        set_string(vm, heap, &scope, object, SYSCALL_PROPERTY, error.syscall);
-        if !error.path.is_empty() {
-            set_string(vm, heap, &scope, object, PATH_PROPERTY, &error.path);
+        if let Some(syscall) = error.syscall {
+            set_string(vm, heap, &scope, object, SYSCALL_PROPERTY, syscall);
+        }
+        if let Some(path) = &error.path {
+            set_string(vm, heap, &scope, object, PATH_PROPERTY, path);
         }
         if let Some(dest) = &error.dest {
             set_string(vm, heap, &scope, object, DEST_PROPERTY, dest);

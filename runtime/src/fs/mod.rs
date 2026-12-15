@@ -243,8 +243,6 @@ const INVALID_ARG_CODE: &str = "ERR_INVALID_ARG_TYPE";
 const INVALID_ARG_VALUE_CODE: &str = "ERR_INVALID_ARG_VALUE";
 /// The range errors' code, Node's own.
 const OUT_OF_RANGE_CODE: &str = "ERR_OUT_OF_RANGE";
-/// The bad-descriptor code.
-const BAD_DESCRIPTOR_CODE: &str = "EBADF";
 /// The largest `uid`/`gid` the kernel takes, as Node validates it.
 const ID_LIMIT: i64 = 4294967295;
 /// The `uid`/`gid` that asks the kernel to change nothing.

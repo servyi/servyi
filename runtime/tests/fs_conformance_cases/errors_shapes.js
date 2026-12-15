@@ -21,3 +21,22 @@ catch (e) { out(e.code + ' ' + e.message); }
 // above, the code is the version-stable part)
 try { fs.readFileSync(root + '/f', {encoding: 42}); out('no-throw'); }
 catch (e) { out(e.code); }
+// an empty path: Node leaves it off the error, and out of the message
+try { fs.readFileSync(''); out('no-throw'); }
+catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === undefined) + ' ' + e.message); }
+// a value error carries no syscall, no errno and no path: its code and its message
+try { fs.chownSync(root + '/f', -5, 0); out('no-throw'); }
+catch (e) { out(e.code + ' ' + (e.errno === undefined) + ' ' + (e.syscall === undefined) + ' ' + (e.path === undefined)); }
+// a type error likewise (its message is the subset's own: no Buffer here).
+// A wrongly shaped path is left to the unit tests: node 18 and node 20
+// answer it differently, as the case above says.
+try { fs.writeFileSync(root + '/f'); out('no-throw'); }
+catch (e) { out(e.code + ' ' + (e.errno === undefined) + ' ' + (e.syscall === undefined) + ' ' + (e.path === undefined)); }
+// a bad descriptor: the syscall on the error, and not in the message
+try { fs.closeSync(99); out('no-throw'); }
+catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === undefined) + ' ' + e.message); }
+try { fs.writeSync(99, 'a'); out('no-throw'); }
+catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === undefined) + ' ' + e.message); }
+// a directory read names the read, and carries no path
+try { fs.readFileSync(root); out('no-throw'); }
+catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === undefined) + ' ' + e.message); }

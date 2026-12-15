@@ -17,8 +17,8 @@ use super::args::{
     option_string, path_argument, text,
 };
 use super::errors::{
-    both_paths, errno_of, from_errno, from_errno_without_path, id_error, io_error, last_errno,
-    not_a_number, not_a_path, throw, with_dest, FsError,
+    both_paths, errno_of, from_errno, from_errno_without_path, id_error, io_error, io_error_to,
+    last_errno, not_a_number, not_a_path, throw, FsError,
 };
 use super::flags::{open_flags, open_options, parse_flags};
 use super::objects::{dirent, mode_of, plain_object, set_number, stats_object};
@@ -174,10 +174,7 @@ pub(super) fn copy_file<'a>(
     }
     match std::fs::copy(&src, &dest) {
         Ok(_copied) => undefined(vm, heap),
-        Err(e) => {
-            let error = io_error(e, SYS_COPYFILE, &src);
-            throw(vm, heap, state, with_dest(error, &dest))
-        }
+        Err(e) => throw(vm, heap, state, io_error_to(e, SYS_COPYFILE, &src, &dest)),
     }
 }
 
@@ -625,14 +622,12 @@ pub(super) fn rm<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
 /// error (Node gives it an errno of its own numbering; ours carries
 /// none, as with `cpSync`'s refusal).
 fn full_directory_refused(path: &str) -> FsError {
-    FsError {
-        code: DIRECTORY_IS_A_DIRECTORY_CODE,
-        errno: None,
-        syscall: SYS_RM,
-        path: path.to_string(),
-        dest: None,
-        message: format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
-    }
+    FsError::new(
+        DIRECTORY_IS_A_DIRECTORY_CODE,
+        format!("Path is a directory: rm returned EISDIR (is a directory) {path}"),
+    )
+    .syscall(SYS_RM)
+    .path(path)
 }
 
 /// Remove one path as `rmSync` does without `recursive`: a file
@@ -675,7 +670,7 @@ pub(super) fn cp<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
         Err(directory_without_recursive(&src))
     } else {
         copy_one(&src_path, Path::new(&dest), recursive)
-            .map_err(|e| with_dest(io_error(e, SYS_CP, &src), &dest))
+            .map_err(|e| io_error_to(e, SYS_CP, &src, &dest))
     };
     match copied {
         Ok(()) => undefined(vm, heap),
@@ -685,16 +680,14 @@ pub(super) fn cp<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
 
 /// A `cpSync` of a directory without `recursive`, Node's own error.
 fn directory_without_recursive(path: &str) -> FsError {
-    FsError {
-        code: DIRECTORY_IS_A_DIRECTORY_CODE,
-        errno: None,
-        syscall: SYS_CP,
-        path: path.to_string(),
-        dest: None,
-        message: format!(
+    FsError::new(
+        DIRECTORY_IS_A_DIRECTORY_CODE,
+        format!(
             "Path is a directory: cp returned EISDIR ({path} is a directory (not copied)) {path}"
         ),
-    }
+    )
+    .syscall(SYS_CP)
+    .path(path)
 }
 
 /// `linkSync(existing, newpath)`: a hard link.
@@ -712,10 +705,12 @@ pub(super) fn link<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
     };
     match std::fs::hard_link(&existing, &newpath) {
         Ok(()) => undefined(vm, heap),
-        Err(e) => {
-            let error = io_error(e, SYS_LINK, &existing);
-            throw(vm, heap, state, with_dest(error, &newpath))
-        }
+        Err(e) => throw(
+            vm,
+            heap,
+            state,
+            io_error_to(e, SYS_LINK, &existing, &newpath),
+        ),
     }
 }
 
@@ -854,10 +849,7 @@ pub(super) fn symlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
     };
     match std::os::unix::fs::symlink(&target, &path) {
         Ok(()) => undefined(vm, heap),
-        Err(e) => {
-            let error = io_error(e, SYS_SYMLINK, &target);
-            throw(vm, heap, state, with_dest(error, &path))
-        }
+        Err(e) => throw(vm, heap, state, io_error_to(e, SYS_SYMLINK, &target, &path)),
     }
 }
 

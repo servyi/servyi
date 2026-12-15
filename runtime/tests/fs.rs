@@ -620,7 +620,7 @@ fn a_wrongly_shaped_call_fails_with_a_type_report() {
         .global_text("out")
         .expect("the host reads the property")
         .expect("the type report");
-    assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|open");
+    assert_eq!(report, "ERR_INVALID_ARG_TYPE|undefined|undefined");
     // the message names the argument, as Node's does
     let message = text(
         &mut session,
@@ -807,7 +807,7 @@ fn chown_refuses_ids_out_of_the_kernel_range() {
     // Node's range: >= -1 (the kernel's own "change nothing") and
     // <= 4294967295
     let report = caught(&mut session, "fs.chownSync(root + '/ids.txt', -5, 0)");
-    assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|open|undefined");
+    assert_eq!(report, "ERR_OUT_OF_RANGE|undefined|undefined|undefined");
     let message = text(
         &mut session,
         "'' + (function () { try { fs.chownSync(root + '/ids.txt', -5, 0); } catch (e) { return e.message; } })()",
@@ -1165,7 +1165,10 @@ fn a_bad_encoding_value_is_refused() {
         &mut session,
         "fs.readFileSync(root + '/text.txt', {encoding: 42})",
     );
-    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
     // Node's own, famously inverted, wording
     let message = text(
         &mut session,
@@ -1184,7 +1187,10 @@ fn a_null_byte_in_a_path_is_refused_at_the_door() {
     let mut session = rooted(dir.path(), &engine);
 
     let report = caught(&mut session, "fs.readFileSync('/tmp/a\\0b.txt')");
-    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
     let message = text(
         &mut session,
         "'' + (function () { try { fs.readFileSync('/tmp/a\\0b.txt'); } catch (e) { return e.message; } })()",
@@ -1251,7 +1257,10 @@ fn an_unknown_encoding_is_refused() {
         .eval("fs.writeFileSync(root + '/t.txt', 'x');")
         .expect("the setup runs");
     let report = caught(&mut session, "fs.readFileSync(root + '/t.txt', 'bogus')");
-    assert_eq!(report, "ERR_INVALID_ARG_VALUE|undefined|open|undefined");
+    assert_eq!(
+        report,
+        "ERR_INVALID_ARG_VALUE|undefined|undefined|undefined"
+    );
     let message = text(
         &mut session,
         "'' + (function () { try { fs.readFileSync(root + '/t.txt', 'bogus'); } catch (e) { return e.message; } })()",
