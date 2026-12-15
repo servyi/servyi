@@ -21,9 +21,12 @@ catch (e) { out(e.code + ' ' + e.message); }
 // above, the code is the version-stable part)
 try { fs.readFileSync(root + '/f', {encoding: 42}); out('no-throw'); }
 catch (e) { out(e.code); }
-// an empty path: Node leaves it off the error, and out of the message
+// an empty path: what every Node answers the same. Node 18 left the
+// path off the error and out of the message; node 20+ report it, as this
+// runtime does — the unit tests carry that answer, which differs by
+// version here.
 try { fs.readFileSync(''); out('no-throw'); }
-catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === undefined) + ' ' + e.message); }
+catch (e) { out(e.code + ' ' + e.errno + ' ' + e.syscall); }
 // a value error carries no syscall, no errno and no path: its code and its message
 try { fs.chownSync(root + '/f', -5, 0); out('no-throw'); }
 catch (e) { out(e.code + ' ' + (e.errno === undefined) + ' ' + (e.syscall === undefined) + ' ' + (e.path === undefined)); }

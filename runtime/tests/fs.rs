@@ -281,6 +281,23 @@ fn stat_reports_the_size_and_the_type_tests() {
 }
 
 #[test]
+fn an_empty_path_is_a_path_on_the_error() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // Node 24's answer: the empty path is on the error, and quoted in
+    // the message — not taken for "no path" (node 18 left it off; M25)
+    let report = caught(&mut session, "fs.readFileSync('')");
+    assert_eq!(report, "ENOENT|-2|open|");
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.readFileSync(''); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(message, "ENOENT: no such file or directory, open ''");
+}
+
+#[test]
 fn a_missing_path_throws_the_node_shaped_error() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let engine = engine_on(dir.path());

@@ -55,7 +55,7 @@ impl FsError {
         self
     }
 
-    /// A path the error names. An empty path is a path: it is kept.
+    /// A path the error names. An empty path is a path.
     pub(super) fn path(mut self, path: &str) -> Self {
         self.path = Some(path.to_string());
         self
@@ -111,19 +111,20 @@ pub(super) fn last_errno() -> i32 {
 /// the paths it puts on the object: `ENOENT: no such file or directory,
 /// open 'x'`, and with a second path `-> 'y'`.
 ///
-/// An empty path is left off the object and out of the message: Node
-/// does that itself. For `fs.readFileSync('')` it answers `ENOENT` with
-/// no `path`, and the message `ENOENT: no such file or directory, open`.
+/// An empty path is a path: it is put on the object and named in the
+/// message, as Node 24 does — for `fs.readFileSync('')` it answers
+/// `ENOENT` with `path: ''` and the message `ENOENT: no such file or
+/// directory, open ''`. (Node 18 left the empty path off; M25.)
 fn failure(errno: i32, syscall: &'static str, path: Option<&str>, dest: Option<&str>) -> FsError {
     let (code, reason) = errno_words(errno);
     let mut error = FsError::new(code, format!("{code}: {reason}, {syscall}"))
         .errno(errno)
         .syscall(syscall);
-    if let Some(path) = path.filter(|path| !path.is_empty()) {
+    if let Some(path) = path {
         error.message.push_str(&format!(" '{path}'"));
         error.path = Some(path.to_string());
     }
-    if let Some(dest) = dest.filter(|dest| !dest.is_empty()) {
+    if let Some(dest) = dest {
         error.message.push_str(&format!(" -> '{dest}'"));
         error.dest = Some(dest.to_string());
     }
