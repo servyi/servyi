@@ -2,6 +2,8 @@
 //! (null bytes refused at the door), the content of a write, the
 //! encoding of a read, the options' flags.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use vm::{Args, Handle, HandleScope, Heap, Object, Tagged, ThreadState, Value, VM};
 
 use super::errors::{invalid_encoding, not_a_path, not_data, null_byte_path, FsError};
@@ -196,6 +198,8 @@ pub(super) fn encoding_name(
 /// The bytes as the encoding's string, Node's own decodings: `utf8`
 /// and its spellings, `latin1`/`binary`, `ascii`, `hex`, `base64`.
 /// Everything else is refused, as Node refuses what it does not know.
+/// The two byte-to-text encodings are their crates': standard base64,
+/// padded, and lowercase hex.
 pub(super) fn decode(bytes: &[u8], encoding: &str) -> Result<String, FsError> {
     match encoding.to_lowercase().as_str() {
         "utf8" | "utf-8" => Ok(String::from_utf8_lossy(bytes).into_owned()),
@@ -204,53 +208,10 @@ pub(super) fn decode(bytes: &[u8], encoding: &str) -> Result<String, FsError> {
             .iter()
             .map(|byte| char::from(byte & ASCII_MASK))
             .collect()),
-        "hex" => {
-            let mut out = String::with_capacity(bytes.len() * HEX_DIGITS_PER_BYTE);
-            for byte in bytes {
-                out.push(hex_digit(byte >> NIBBLE_BITS));
-                out.push(hex_digit(byte & LOW_NIBBLE));
-            }
-            Ok(out)
-        }
-        "base64" => Ok(base64(bytes)),
+        "hex" => Ok(hex::encode(bytes)),
+        "base64" => Ok(STANDARD.encode(bytes)),
         _ => Err(invalid_encoding(&format!("'{encoding}'"))),
     }
-}
-
-/// One hex digit, lowercase.
-fn hex_digit(nibble: u8) -> char {
-    char::from_digit(u32::from(nibble), HEX_RADIX).expect("a nibble is a hex digit")
-}
-
-/// The bytes as base64, padded: every three bytes four characters,
-/// the last group padded to say how many bytes it held.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; ALPHABET_LEN] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(BASE64_GROUP) * BASE64_CHARS);
-    for group in bytes.chunks(BASE64_GROUP) {
-        // three bytes packed high; the sextets read off the top
-        let packed = (u32::from(group[FIRST_BYTE]) << (BYTE_BITS * BASE64_GROUP_MINUS_ONE))
-            | (u32::from(group.get(SECOND_BYTE).copied().unwrap_or_default()) << BYTE_BITS)
-            | u32::from(group.get(THIRD_BYTE_IN_GROUP).copied().unwrap_or_default());
-        let sextets = [
-            (packed >> HIGH_SEXTET) & SEXTET_MASK,
-            (packed >> MID_SEXTET) & SEXTET_MASK,
-            (packed >> LOW_SEXTET) & SEXTET_MASK,
-            packed & SEXTET_MASK,
-        ];
-        for (place, sextet) in sextets.iter().enumerate() {
-            // a place is real while its sextet lies inside the bytes
-            // the group actually holds
-            let real = place * BITS_PER_SEXTET < group.len() * BYTE_BITS as usize;
-            out.push(if real {
-                ALPHABET[*sextet as usize] as char
-            } else {
-                BASE64_PAD
-            });
-        }
-    }
-    out
 }
 
 /// A string option of the options argument: `options.name`, when it is

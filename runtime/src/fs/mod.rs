@@ -228,28 +228,8 @@ const EXCLUSIVE_BYTE: u8 = b'x';
 /// A byte's whole range, as a written value.
 const BYTE_RANGE: std::ops::RangeInclusive<i64> = 0..=255;
 
-/// The decodings the subset carries, Node's own: the numbers their
-/// shapes need.
+/// The high bit the `ascii` decoding drops.
 const ASCII_MASK: u8 = 0o177;
-const HEX_DIGITS_PER_BYTE: usize = 2;
-const HEX_RADIX: u32 = 16;
-const BASE64_GROUP: usize = 3;
-/// How far the first byte of a base64 group sits in the packed word.
-const BASE64_GROUP_MINUS_ONE: u32 = 2;
-const BASE64_CHARS: usize = 4;
-const ALPHABET_LEN: usize = 64;
-const SEXTET_MASK: u32 = 0o77;
-const HIGH_SEXTET: u32 = 18;
-const MID_SEXTET: u32 = 12;
-const LOW_SEXTET: u32 = 6;
-const BITS_PER_SEXTET: usize = 6;
-const NIBBLE_BITS: u8 = 4;
-const LOW_NIBBLE: u8 = 0o17;
-const BYTE_BITS: u32 = 8;
-const FIRST_BYTE: usize = 0;
-const SECOND_BYTE: usize = 1;
-const THIRD_BYTE_IN_GROUP: usize = 2;
-const BASE64_PAD: char = '=';
 const FLAG_OPTION: &str = "flag";
 const MODE_OPTION: &str = "mode";
 /// What a create makes a directory with, when no mode rides along.

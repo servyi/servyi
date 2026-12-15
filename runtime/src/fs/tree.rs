@@ -18,11 +18,10 @@ pub(super) fn walk(root: &Path, relative: &str, entries: &mut Vec<(String, Strin
     };
     for child in children.flatten() {
         let name = child.file_name().to_string_lossy().into_owned();
-        let below = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
+        let below = Path::new(relative)
+            .join(&name)
+            .to_string_lossy()
+            .into_owned();
         let parent = root.to_string_lossy().into_owned();
         let mode = mode_of(&child.path());
         entries.push((name, parent, below.clone(), mode));
