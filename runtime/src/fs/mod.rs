@@ -241,6 +241,8 @@ const BASE64_DIGITS_PER_GROUP: usize = 4;
 const BASE64_DIGITS_MAKING_NOTHING: usize = 1;
 /// Base64 stops at its padding.
 const BASE64_PAD: u8 = b'=';
+/// The last code a character may have and still be ASCII.
+const ASCII_LIMIT: u8 = 0o200;
 /// The digits of base64, and the two the URL-safe spelling writes for
 /// the last of them.
 const BASE64_PLUS: u8 = b'+';

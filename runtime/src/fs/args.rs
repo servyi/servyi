@@ -782,14 +782,18 @@ pub(super) fn encode(content: &Content, encoding: &Encoding) -> Result<Vec<u8>, 
         "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => {
             Ok(units.iter().flat_map(|unit| unit.to_le_bytes()).collect())
         }
-        // the digits of a text are read off its low bytes, as `latin1`
-        // writes them: a surrogate pair is two bytes there, and a `=`
-        // among them ends the digits
+        // hex's digits are read off the low bytes, as `latin1` writes
+        // them; base64's are read off the characters: an ASCII digit
+        // is a digit, `=` ends the run, every other character — a
+        // non-ASCII one, a surrogate among them — is skipped, as
+        // node's decoder does (measured 2026-12-16, on the runner
+        // image that rolled that day; node 18 had stopped at the
+        // first character that was no digit)
         "hex" | "base64" | "base64url" => {
             let low: Vec<u8> = units.iter().map(|unit| *unit as u8).collect();
             match name.to_lowercase().as_str() {
                 "hex" => Ok(hex_bytes(&low)),
-                _ => Ok(base64_bytes(&low)),
+                _ => Ok(base64_bytes(units)),
             }
         }
         _ => Err(invalid_encoding(&values::quoted(name))),
@@ -819,25 +823,35 @@ static LENIENT_BASE64: GeneralPurpose = GeneralPurpose::new(
 
 /// The bytes a base64 text spells: the digits until the padding
 /// (`BASE64_PAD` ends them), each in either alphabet — `base64` and
-/// `base64url` read the same digits — and everything that is no digit
-/// skipped; the leftover digits of a group make nothing, one digit
-/// none.
-fn base64_bytes(text: &[u8]) -> Vec<u8> {
-    let digits: Vec<u8> = text
+/// `base64url` read the same digits — and every other character
+/// skipped, whatever its width: a non-ASCII unit and a surrogate are
+/// not `latin1`'s low byte here (a surrogate's low byte is `=`, which
+/// would end the run as padding does); the leftover digits of a group
+/// make nothing, one digit none.
+fn base64_bytes(units: &[u16]) -> Vec<u8> {
+    let digits: Vec<u8> = units
         .iter()
         .copied()
-        .take_while(|written| *written != BASE64_PAD)
-        .filter_map(|written| match written {
-            URLSAFE_PLUS => Some(BASE64_PLUS),
-            URLSAFE_SLASH => Some(BASE64_SLASH),
-            written
-                if written.is_ascii_alphanumeric()
-                    || written == BASE64_PLUS
-                    || written == BASE64_SLASH =>
-            {
-                Some(written)
+        .take_while(|unit| *unit != u16::from(BASE64_PAD))
+        .filter_map(|unit| {
+            let written = unit as u8;
+            match unit {
+                unit if unit < u16::from(ASCII_LIMIT) => match written {
+                    URLSAFE_PLUS => Some(BASE64_PLUS),
+                    URLSAFE_SLASH => Some(BASE64_SLASH),
+                    written
+                        if written.is_ascii_alphanumeric()
+                            || written == BASE64_PLUS
+                            || written == BASE64_SLASH =>
+                    {
+                        Some(written)
+                    }
+                    _ => None,
+                },
+                // a character beyond ASCII is no digit and no padding:
+                // skipped, whatever its code
+                _ => None,
             }
-            _ => None,
         })
         .collect();
     let whole = match digits.len() % BASE64_DIGITS_PER_GROUP {

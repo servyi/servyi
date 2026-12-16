@@ -2114,12 +2114,17 @@ fn an_encoding_is_what_node_takes_by_name() {
         message,
         "The argument 'encoding' is invalid encoding. Received 'utf16be'"
     );
-    // the digits of a text are read off its low bytes: a pair of surrogates
-    // is `=` and nothing there, which ends them
+    // the digits of a text are read off its characters: every
+    // character that is no digit is skipped — a surrogate pair among
+    // them — and `=` alone ends them. (Node changed this between
+    // builds of 24: the runner image that rolled on 2026-12-16 skips,
+    // and this engine follows it; node 18 and 24.22.3 stopped at the
+    // first character that was no digit, and `ab\ud83d\ude00cd` made
+    // one byte `69` there)
     holds(
         &mut session,
         "(function () { fs.writeFileSync(root + '/b', 'ab\\ud83d\\ude00cd', 'base64'); \
-         return fs.readFileSync(root + '/b', 'hex') === '69'; })()",
+         return fs.readFileSync(root + '/b', 'hex') === '69b71d'; })()",
     );
     holds(
         &mut session,

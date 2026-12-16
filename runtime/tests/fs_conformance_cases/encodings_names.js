@@ -33,8 +33,19 @@ var show = function (answer) {
 // below is made from bytes instead, which both engines read the same.)
 var text = 'a\u00e9\u20ac\ud83d\ude00z';
 var names = ['utf8', 'utf-8', 'UTF-8', 'Utf8', 'unicode-1-1-utf-8', 'latin1', 'binary', 'iso-8859-1', 'ascii', 'asciI', 'base64', 'BASE64', 'base64url', 'BASE64URL', 'hex', 'HEX', 'ucs2', 'ucs-2', 'UCS2', 'utf16le', 'utf-16le', 'utf16be', 'utf-16be', 'ucs-2-le', 'utf32le', 'utf-32le', '', 'utf', 'buffer', 'Buffer', 'BUFFER', 'json', 'raw', ' latin1', 'latin1 '];
+// how base64 treats a character that is no digit changed between
+// node builds: 24.22.3 and node 18 read a text's low bytes (a
+// surrogate pair's high byte is `=`, which ends the digits), the build
+// on the runner image of 2026-12-16 skips every character that is no
+// digit — and this engine follows the skipping shape. A behavior probe
+// would not gate the two sides the same way, so the gate is the node's
+// version, injected into both engines by the runner: the lines compare
+// on a node that skips, are skipped on one that stops. The hex family
+// is the leading run of digits on every build, and compares everywhere
 for (var i = 0; i < names.length; i++) {
   var name = names[i];
+  var base64Family = name === 'base64' || name === 'BASE64' || name === 'base64url' || name === 'BASE64URL';
+  if (base64Family && !modernNode) { continue; }
   fact("writeFileSync(w, text, '" + name + "'), then the bytes", function () {
     fs.writeFileSync(root + '/w', text, name);
     return fs.readFileSync(root + '/w', 'hex');
@@ -54,18 +65,25 @@ for (var l = 0; l < loneNames.length; l++) {
     return fs.readFileSync(root + '/w', 'hex');
   });
 }
-// a pair of surrogates before the digits ends the digits: its low bytes are `=` and nothing
+// a pair of surrogates before the digits: on the old road its low
+// bytes are `=` and nothing, which ends the digits; on the new one
+// the pair is skipped and the digits around it join. Gated with the
+// base64 family above, for the same reason
 fs.writeFileSync(root + '/pair', dataOf([0x61, 0x62, 0x34, 0x1e, 0x61, 0x62]));
-fact("a string whose pair's low bytes spell digits, as base64", function () {
-  var tricky = fs.readFileSync(root + '/pair', 'ucs2');
-  fs.writeFileSync(root + '/w', tricky, 'base64');
-  return fs.readFileSync(root + '/w', 'hex');
-});
+if (modernNode) {
+  fact("a string whose pair's low bytes spell digits, as base64", function () {
+    var tricky = fs.readFileSync(root + '/pair', 'ucs2');
+    fs.writeFileSync(root + '/w', tricky, 'base64');
+    return fs.readFileSync(root + '/w', 'hex');
+  });
+}
 
-// the same, named as an options object's property
+// the same, named as an options object's property (the base64 ones
+// gated with the family)
 var objectNames = ['utf-8', 'latin1', 'ucs2', 'base64url', 'buffer', 'zz', '', 'utf16be'];
 for (var j = 0; j < objectNames.length; j++) {
   var named = objectNames[j];
+  if ((named === 'base64' || named === 'base64url') && !modernNode) { continue; }
   fact("writeFileSync(w, text, {encoding: '" + named + "'}), then the bytes", function () {
     fs.writeFileSync(root + '/w', text, { encoding: named });
     return fs.readFileSync(root + '/w', 'hex');
