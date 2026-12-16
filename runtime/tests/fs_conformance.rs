@@ -38,11 +38,12 @@ const CASES_DIR: &str = "tests/fs_conformance_cases";
 
 /// The prologue both sides run: the scratch directory, and the one
 /// channel a case answers through.
-fn prologue(root: &Path, modern: bool) -> String {
+fn prologue(root: &Path, modern: bool, skips: bool) -> String {
     format!(
         "var root = {root:?};\n\
          var results = [];\n\
          var modernNode = {modern};\n\
+         var skipsNondigits = {skips};\n\
          function out(line) {{ results.push('' + line); }}\n"
     )
 }
@@ -94,10 +95,10 @@ const OURS_EPILOGUE: &str = "globalThis.out = results.join('\\n');\n";
 
 /// Run one case under a real Node, in its own scratch directory, and
 /// answer the lines the process printed.
-fn node_answer(case: &str, name: &str, root: &Path, modern: bool) -> Vec<String> {
+fn node_answer(case: &str, name: &str, root: &Path, modern: bool, skips: bool) -> Vec<String> {
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root, modern),
+        prologue = prologue(root, modern, skips),
         adapters = NODE_ADAPTERS,
         case = case,
         epilogue = NODE_EPILOGUE,
@@ -122,7 +123,7 @@ fn node_answer(case: &str, name: &str, root: &Path, modern: bool) -> Vec<String>
 /// Run one case under this runtime's engine, in its own scratch
 /// directory, and answer the lines the script left in the global
 /// `out`.
-fn our_answer(case: &str, root: &Path, modern: bool) -> Result<Vec<String>, String> {
+fn our_answer(case: &str, root: &Path, modern: bool, skips: bool) -> Result<Vec<String>, String> {
     let agent = root.parent().expect("a parent").join("agent");
     std::fs::create_dir_all(&agent).expect("the agent directory");
     std::fs::write(agent.join("code.ts"), "var TRANSITIONS = {};").expect("the code is written");
@@ -132,7 +133,7 @@ fn our_answer(case: &str, root: &Path, modern: bool) -> Result<Vec<String>, Stri
     let mut session = engine.attach(ctx).expect("the session");
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root, modern),
+        prologue = prologue(root, modern, skips),
         adapters = OURS_ADAPTERS,
         case = case,
         epilogue = OURS_EPILOGUE,
@@ -240,6 +241,27 @@ fn scratch(name: &str) -> (tempfile::TempDir, tempfile::TempDir) {
     (one, two)
 }
 
+/// How the node on this machine treats a character that is no base64
+/// digit, asked of the binary itself: one write of a surrogate pair
+/// between two digits — a build that stops makes nothing, one that
+/// skips makes a byte. The runner's image pool mixes node builds that
+/// answer differently (measured 2026-12-16), so the version cannot
+/// say; the answer is injected into both engines' prologues, keeping
+/// the comparison's gating symmetric.
+fn node_skips_nondigits() -> bool {
+    let held = tempfile::tempdir().expect("the probe's directory");
+    let probe = held.path().join("lenient");
+    let script = "require('fs').writeFileSync(process.argv[1], 'a\\ud83d\\ude00z', 'base64');";
+    let run = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&probe)
+        .output()
+        .expect("node runs the probe");
+    assert!(run.status.success(), "node refused the probe");
+    std::fs::read(&probe).is_ok_and(|written| !written.is_empty())
+}
+
 #[test]
 fn every_case_answers_what_node_answers() {
     // the suite measures against the real thing: it needs node
@@ -258,6 +280,7 @@ fn every_case_answers_what_node_answers() {
         .and_then(|year| year.parse::<u32>().ok())
         .unwrap_or_default();
     let node_is_modern = major >= 20;
+    let node_skips_nondigits = node_skips_nondigits();
 
     let mut divergences = Vec::new();
     let mut skipped = Vec::new();
@@ -278,8 +301,14 @@ fn every_case_answers_what_node_answers() {
             seed(&our_root);
         }
 
-        let expected = node_answer(&case, &name, &node_root, node_is_modern);
-        match our_answer(&case, &our_root, node_is_modern) {
+        let expected = node_answer(
+            &case,
+            &name,
+            &node_root,
+            node_is_modern,
+            node_skips_nondigits,
+        );
+        match our_answer(&case, &our_root, node_is_modern, node_skips_nondigits) {
             Ok(answered) if expected == answered => {}
             Ok(answered) => divergences.push(report(&name, &expected, &answered)),
             Err(failed) => divergences.push(format!(
