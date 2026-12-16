@@ -2495,3 +2495,79 @@ fn a_copy_asks_the_filesystem_to_clone_as_its_mode_says() {
         "fs.constants.COPYFILE_FICLONE === 2 && fs.constants.COPYFILE_FICLONE_FORCE === 4",
     );
 }
+
+#[test]
+fn a_failed_forced_clone_leaves_a_link_and_its_target() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a filesystem that cannot clone: tmpfs (/dev/shm) is one — a
+    // forced clone onto it fails ENOTSUP wherever the sources sit
+    let no_clone = std::path::Path::new("/dev/shm");
+    let scratch = no_clone.join("fs-clone-test");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).expect("the tmpfs scratch");
+    std::fs::write(scratch.join("src"), b"THE SOURCE").expect("the source");
+    std::fs::write(scratch.join("target"), b"THE TARGET").expect("the target");
+    std::os::unix::fs::symlink(scratch.join("target"), scratch.join("dest")).expect("the link");
+
+    let src = scratch.join("src").to_string_lossy().into_owned();
+    let dest = scratch.join("dest").to_string_lossy().into_owned();
+    let target = scratch.join("target").to_string_lossy().into_owned();
+    session
+        .eval(&format!(
+            "try {{ fs.copyFileSync({src:?}, {dest:?}, 4); }} catch (e) {{ globalThis.out = e.code + '|' + e.syscall; }}"
+        ))
+        .expect("the forced clone runs");
+    let report = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the refusal");
+    assert_eq!(report, "ENOTSUP|copyfile");
+
+    // the bug this fixes: node, failing here, removes the link and
+    // empties the file it pointed at. This runtime leaves both as
+    // they stood (M33)
+    assert!(
+        std::fs::symlink_metadata(scratch.join("dest"))
+            .expect("the link is still there")
+            .file_type()
+            .is_symlink(),
+        "the destination is still the link"
+    );
+    let kept = std::fs::read(&target).expect("the target is still there");
+    assert_eq!(kept, b"THE TARGET", "the file it pointed at kept its text");
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn a_plain_copy_still_truncates_through_a_link() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a copy without the clone bits still goes through a link, as it
+    // always did: the file it points at is overwritten, the link stays
+    let scratch = dir.path().join("through");
+    std::fs::create_dir_all(&scratch).expect("the scratch");
+    std::fs::write(scratch.join("src"), b"NEW").expect("the source");
+    std::fs::write(scratch.join("target"), b"OLD").expect("the target");
+    std::os::unix::fs::symlink(scratch.join("target"), scratch.join("dest")).expect("the link");
+    let src = scratch.join("src").to_string_lossy().into_owned();
+    let dest = scratch.join("dest").to_string_lossy().into_owned();
+    session
+        .eval(&format!(
+            "fs.copyFileSync({src:?}, {dest:?}); globalThis.out = fs.readFileSync({dest:?}, 'utf8');"
+        ))
+        .expect("the plain copy runs");
+    let read = session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the copy went through");
+    assert_eq!(read, "NEW");
+    assert!(std::fs::symlink_metadata(scratch.join("dest"))
+        .expect("the link is still there")
+        .file_type()
+        .is_symlink());
+}

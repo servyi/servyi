@@ -16,7 +16,7 @@ try { fs.readFileSync('/tmp/a\0b'); out('no-throw'); }
 catch (e) { out(e.code); }
 // a uid out of the kernel's range
 try { fs.chownSync(root + '/f', -5, 0); out('no-throw'); }
-catch (e) { out(e.code + ' ' + e.message); }
+catch (e) { out(e.code + (modernNode ? ' ' + e.message : '')); }
 // an encoding that is not one, on the options object (message: as
 // above, the code is the version-stable part)
 try { fs.readFileSync(root + '/f', {encoding: 42}); out('no-throw'); }

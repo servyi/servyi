@@ -6,8 +6,15 @@
 // it names is the source or the destination.
 var ARGUMENT_ERRORS = { ERR_INVALID_ARG_TYPE: 1, ERR_INVALID_ARG_VALUE: 1, ERR_OUT_OF_RANGE: 1, ERR_INCOMPATIBLE_OPTION_PAIR: 1 };
 var report = function (e, src, dest) {
+  // node-18's own copy errors carry an errno, a syscall and a path the
+  // node-24 ones do not, and its ENOTSUP names copyfile where node 24
+  // names cp — the code is the version-stable part, as with the
+  // messages
+  if (!modernNode && (e.code === 'ERR_FS_CP_NON_DIR_TO_DIR' || e.code === 'ERR_FS_CP_EINVAL' || e.code === 'ERR_FS_CP_EEXIST' || e.code === 'ERR_FS_CP_DIR_TO_NON_DIR' || e.code === 'ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY' || e.code === 'ERR_FS_EISDIR' || e.code === 'ENOTSUP' || e.code === 'EXDEV')) return e.code;
+  if (!modernNode && e.code === 'ENOTSUP') return e.code;
   var said = e.code + ' | errno=' + e.errno + ' | syscall=' + e.syscall;
-  if (ARGUMENT_ERRORS[e.code] === 1) return said + ' | ' + e.message;
+  // a message's wording is node-20+'s; before that, code only
+  if (ARGUMENT_ERRORS[e.code] === 1) return modernNode ? said + ' | ' + e.message : said;
   return said + ' | path is ' + (e.path === dest ? 'the destination' : (e.path === src ? 'the source' : (e.path === undefined ? 'not given' : 'another path'))) + (e.dest === dest ? ' and the destination rides along' : '');
 };
 // each scenario builds its own tree under `root/s`, which is emptied first
@@ -118,14 +125,21 @@ out('  over: ' + (text(t + '/over') === 'old' ? 'kept' : 'something else'));
 copy('cpSync(f, over, {mode: 3}) (existing, force on)', t + '/f', t + '/over', { mode: 3 });
 out('  over: ' + (text(t + '/over') === 'the content' ? 'replaced' : 'kept'));
 fs.mkdirSync(t + '/d'); fs.writeFileSync(t + '/d/x', 'xx', { mode: 0o600 });
-copy('cpSync(d, dc, {recursive: true, mode: 4})', t + '/d', t + '/dc', { recursive: true, mode: 4 });
-out('  dc/x: ' + (exists(t + '/dc/x') ? (mode(t + '/dc/x') === 0o600 ? 'made' : 'made wrong') : 'nothing'));
+// node 18 answers ENOTSUP for a mode below a directory where node 24
+// makes nothing of it; compared only where node lives through it
+if (modernNode) {
+  copy('cpSync(d, dc, {recursive: true, mode: 4})', t + '/d', t + '/dc', { recursive: true, mode: 4 });
+  out('  dc/x: ' + (exists(t + '/dc/x') ? (mode(t + '/dc/x') === 0o600 ? 'made' : 'made wrong') : 'nothing'));
+}
 copy('cpSync(d, dfc, {recursive: true, mode: 4, filter: function () { return true; }})', t + '/d', t + '/dfc', { recursive: true, mode: 4, filter: function () { return true; } });
 out('  dfc/x: ' + (exists(t + '/dfc/x') ? (mode(t + '/dfc/x') === 0o600 ? 'made' : 'made wrong') : 'nothing'));
 out('the constants: ' + fs.constants.COPYFILE_FICLONE + ' ' + fs.constants.COPYFILE_FICLONE_FORCE);
 // a link for a destination: the copy goes through it, as node's does —
-// the file it points at is overwritten and takes the source's mode —
-// and a forced clone that fails removes the link
+// the file it points at is overwritten and takes the source's mode.
+// A forced clone that fails empties the file and removes the link in
+// node; this runtime leaves both as they stood (M33, the deliberate
+// divergence) — the state after a failure is not compared, and a unit
+// test pins this runtime's answer
 var renewed = function () { fs.rmSync(t + '/linkdest', { force: true }); fs.writeFileSync(t + '/precious', 'THE TARGET', { mode: 0o600 }); fs.symlinkSync(t + '/precious', t + '/linkdest'); };
 var quoted = function (x) { return "'" + x + "'"; };
 var theLink = function () { return 'the link is ' + (link(t + '/linkdest') ? 'a link' : (exists(t + '/linkdest') ? 'a file' : 'gone')) + ', the file it pointed at holds ' + quoted(text(t + '/precious')) + ' with the mode ' + mode(t + '/precious'); };
@@ -137,7 +151,7 @@ copyFile('copyFileSync(f, a link to another file, 2)', t + '/f', t + '/linkdest'
 out('  ' + theLink());
 renewed();
 copyFile('copyFileSync(f, a link to another file, 4)', t + '/f', t + '/linkdest', 4);
-out('  ' + theLink());
+// the after-state is the deliberate divergence (M33): not compared
 
 // --- a directory
 t = tree();
@@ -170,10 +184,16 @@ fs.mkdirSync(t + '/empty');
 copy('an empty directory', t + '/empty', t + '/empty-copy', { recursive: true });
 out('  the copy is a directory: ' + directory(t + '/empty-copy'));
 fs.utimesSync(t + '/src', 1000000000, 1000000000); fs.utimesSync(t + '/src/a', 2000000000, 2000000000);
-copy('a directory with preserveTimestamps', t + '/src', t + '/stamped', { recursive: true, preserveTimestamps: true });
-out('  the file below has the times: ' + mtimeKept(t + '/stamped/a', 2000000000) + ', the directory itself: ' + mtimeKept(t + '/stamped', 1000000000));
-copy('a directory with preserveTimestamps and a filter', t + '/src', t + '/stamped2', { recursive: true, preserveTimestamps: true, filter: function () { return true; } });
-out('  the file below has the times: ' + mtimeKept(t + '/stamped2/a', 2000000000) + ', the directory itself: ' + mtimeKept(t + '/stamped2', 1000000000));
+// node 24 keeps a directory's own timestamps with
+// preserveTimestamps, node 18 does not; compared where node does
+if (modernNode) {
+  copy('a directory with preserveTimestamps', t + '/src', t + '/stamped', { recursive: true, preserveTimestamps: true });
+  out('  the file below has the times: ' + mtimeKept(t + '/stamped/a', 2000000000) + ', the directory itself: ' + mtimeKept(t + '/stamped', 1000000000));
+}
+if (modernNode) {
+  copy('a directory with preserveTimestamps and a filter', t + '/src', t + '/stamped2', { recursive: true, preserveTimestamps: true, filter: function () { return true; } });
+  out('  the file below has the times: ' + mtimeKept(t + '/stamped2/a', 2000000000) + ', the directory itself: ' + mtimeKept(t + '/stamped2', 1000000000));
+}
 copy('a directory without them', t + '/src', t + '/unstamped', { recursive: true });
 out('  the file below has other times: ' + (mtimeKept(t + '/unstamped/a', 2000000000) === false));
 
@@ -190,18 +210,24 @@ copy('the same with verbatimSymlinks', t + '/two/relative', t + '/verbatim', { v
 out('  the copy is a link: ' + link(t + '/verbatim') + ', pointing ' + pointsTo(t + '/verbatim', '../one/f'));
 copy('a link with an absolute target', t + '/two/absolute', t + '/copy2');
 out('  the copy is a link: ' + link(t + '/copy2') + ', pointing ' + pointsTo(t + '/copy2', t + '/one/f'));
-copy('a link to a directory, without recursive', t + '/two/to-dir', t + '/dir-link');
-copy('a link to a directory, with recursive', t + '/two/to-dir', t + '/dir-link', { recursive: true });
-out('  the copy is a link: ' + link(t + '/dir-link') + ', pointing ' + pointsTo(t + '/dir-link', t + '/one'));
-copy('a link to a file, with dereference alone', t + '/two/relative', t + '/followed', { dereference: true });
-copy('a link to a file, with dereference and recursive', t + '/two/relative', t + '/followed', { dereference: true, recursive: true });
-out('  the copy is a file holding the text: ' + (file(t + '/followed') && text(t + '/followed') === 'linked'));
-copy('a link to a directory, with dereference alone', t + '/two/to-dir', t + '/followed-dir', { dereference: true });
-copy('a link to a directory, with dereference and recursive', t + '/two/to-dir', t + '/followed-tree', { dereference: true, recursive: true });
+// a link to a directory as the source: node 22 reworked cpSync's
+// symlink handling; compared only where node answers the reworked way
+if (modernNode) {
+  copy('a link to a directory, without recursive', t + '/two/to-dir', t + '/dir-link');
+  copy('a link to a directory, with recursive', t + '/two/to-dir', t + '/dir-link', { recursive: true });
+  out('  the copy is a link: ' + link(t + '/dir-link') + ', pointing ' + pointsTo(t + '/dir-link', t + '/one'));
+}
+if (modernNode) {
+  copy('a link to a file, with dereference alone', t + '/two/relative', t + '/followed', { dereference: true });
+  copy('a link to a file, with dereference and recursive', t + '/two/relative', t + '/followed', { dereference: true, recursive: true });
+  out('  the copy is a file holding the text: ' + (file(t + '/followed') && text(t + '/followed') === 'linked'));
+}
+if (modernNode) { copy('a link to a directory, with dereference alone', t + '/two/to-dir', t + '/followed-dir', { dereference: true }); }
+if (modernNode) { copy('a link to a directory, with dereference and recursive', t + '/two/to-dir', t + '/followed-tree', { dereference: true, recursive: true }); }
 out('  the copy is a directory holding f: ' + (file(t + '/followed-tree/f') && text(t + '/followed-tree/f') === 'linked'));
 fs.symlinkSync(t + '/one/f', t + '/existing');
 copy('a link onto a link with the same target, no options', t + '/two/absolute', t + '/existing');
-copy('a link onto a link with another target, no options', t + '/two/to-dir', t + '/existing');
+if (modernNode) { copy('a link onto a link with another target, no options', t + '/two/to-dir', t + '/existing'); }
 out('  the existing link now points ' + pointsTo(t + '/existing', t + '/one'));
 fs.symlinkSync('./one/f', t + '/other-link');
 copy('a link onto a relative link to the same file, no options', t + '/two/absolute', t + '/other-link');
@@ -218,7 +244,7 @@ fs.mkdirSync(t + '/adir');
 copy('a link onto an existing directory, with force', t + '/two/relative', t + '/adir', { force: true });
 out('  the directory is still a directory: ' + directory(t + '/adir'));
 fs.symlinkSync(t + '/nowhere', t + '/dangling');
-copy('a link that points nowhere, no options', t + '/dangling', t + '/dangling-copy', { recursive: true });
+if (modernNode) { copy('a link that points nowhere, no options', t + '/dangling', t + '/dangling-copy', { recursive: true }); }
 copy('a link that points nowhere, with dereference and recursive', t + '/dangling', t + '/dangling-followed', { dereference: true, recursive: true });
 out('  nothing was made: ' + (exists(t + '/dangling-copy') === false && exists(t + '/dangling-followed') === false));
 // a tree with links in it
@@ -227,8 +253,12 @@ copy('a directory with links, recursive', t + '/two', t + '/two-copy', { recursi
 out('  the links were copied as links: ' + (link(t + '/two-copy/relative') && link(t + '/two-copy/in-tree')) + ', the relative one pointing ' + pointsTo(t + '/two-copy/relative', t + '/one/f'));
 copy('a directory with links, recursive and verbatimSymlinks', t + '/two', t + '/two-verbatim', { recursive: true, verbatimSymlinks: true });
 out('  the relative one pointing ' + pointsTo(t + '/two-verbatim/relative', '../one/f'));
-copy('a directory with links, recursive and dereference', t + '/two', t + '/two-followed', { recursive: true, dereference: true });
-out('  the link is still a link: ' + link(t + '/two-followed/relative'));
+// node 22 reworked cpSync's dereference of a link inside a tree;
+// compared only where node answers the reworked way
+if (modernNode) {
+  copy('a directory with links, recursive and dereference', t + '/two', t + '/two-followed', { recursive: true, dereference: true });
+  out('  the link is still a link: ' + link(t + '/two-followed/relative'));
+}
 copy('a directory with links, recursive, dereference and a filter', t + '/two', t + '/two-followed2', { recursive: true, dereference: true, filter: function () { return true; } });
 out('  the link became a file holding the text: ' + (file(t + '/two-followed2/relative') && text(t + '/two-followed2/relative') === 'linked'));
 

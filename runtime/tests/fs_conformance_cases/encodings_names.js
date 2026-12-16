@@ -5,7 +5,8 @@
 // only one that shows an unpaired surrogate.
 var report = function (e) {
   var said = e.code + ' | errno=' + e.errno + ' | syscall=' + e.syscall;
-  return e.errno === undefined && e.syscall === undefined ? said + ' | ' + e.message : said;
+  // a message's wording is node-20+'s; before that, code only
+  return e.errno === undefined && e.syscall === undefined && modernNode ? said + ' | ' + e.message : said;
 };
 var fact = function (label, action) {
   try { out(label + ' => ok ' + show(action())); }

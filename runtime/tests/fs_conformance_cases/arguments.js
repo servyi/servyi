@@ -2,6 +2,10 @@
 // it says to a value it cannot take — the code, and the message, which
 // names the value as Node shows it. Measured on node 24, and printed in
 // full: none of these messages carries a path.
+// a message's wording is node-20+'s (the invalid-encoding one is
+// inverted on node 18, and a function's name is shown differently);
+// before node 20 the code, the errno and the syscall are the
+// version-stable part
 var say = function (label, action) {
   try { action(); out(label + ' => ok'); }
   catch (e) {
@@ -10,7 +14,7 @@ var say = function (label, action) {
     var said = e.code + ' | errno=' + e.errno + ' | syscall=' + e.syscall;
     // an argument error carries neither an errno nor a syscall; a file error carries both
     var argumentError = e.errno === undefined && e.syscall === undefined;
-    out(label + ' => ' + (argumentError ? said + ' | ' + e.message : said));
+    out(label + ' => ' + (argumentError && modernNode ? said + ' | ' + e.message : said));
   }
 };
 fs.writeFileSync(root + '/f', 'hello');
@@ -59,8 +63,13 @@ say('openSync(f, 1.5)', () => fs.openSync(root + '/f', 1.5));
 say('openSync(f, -0.5)', () => fs.openSync(root + '/f', -0.5));
 say('openSync(f, NaN)', () => fs.openSync(root + '/f', NaN));
 say('openSync(f, Infinity)', () => fs.openSync(root + '/f', Infinity));
-say('openSync(f, 2147483648)', () => fs.openSync(root + '/f', 2147483648));
-say('openSync(f, -2147483649)', () => fs.openSync(root + '/f', -2147483649));
+// node before 20 aborts its process on a flag at or past 2^31 (an
+// assertion in its C++); node 20+ validates. The lines compare only
+// where node lives through them
+if (modernNode) {
+  say('openSync(f, 2147483648)', () => fs.openSync(root + '/f', 2147483648));
+  say('openSync(f, -2147483649)', () => fs.openSync(root + '/f', -2147483649));
+}
 say('openSync(f, 1e10)', () => fs.openSync(root + '/f', 1e10));
 say('openSync(f, true)', () => fs.openSync(root + '/f', true));
 say('openSync(f, {})', () => fs.openSync(root + '/f', {}));
@@ -92,17 +101,22 @@ say('readdirSync(d, {withFileTypes: []}) is an empty list', () => fs.readdirSync
 say('readdirSync(d, {withFileTypes: "yes"}) is an empty list', () => fs.readdirSync(root + '/d', { withFileTypes: 'yes' }).length);
 say('cpSync(f, copy, {dereference: "yes"})', () => fs.cpSync(root + '/f', root + '/c1', { dereference: 'yes' }));
 say('cpSync(f, copy, {force: "no"})', () => fs.cpSync(root + '/f', root + '/c2', { force: 'no' }));
-// modes
-say('openSync(m1, "w", "0o644")', () => fs.openSync(root + '/m1', 'w', '0o644'));
-say('openSync(m2, "w", "644") mode', () => { fs.closeSync(fs.openSync(root + '/m2', 'w', '644')); out('   mode ' + (fs.statSync(root + '/m2').mode & 0o777).toString(8)); });
-say('openSync(m3, "w", 1.5)', () => fs.openSync(root + '/m3', 'w', 1.5));
-say('openSync(m4, "w", 4294967296)', () => fs.openSync(root + '/m4', 'w', 4294967296));
-say('openSync(m5, "w", -1)', () => fs.openSync(root + '/m5', 'w', -1));
-say('openSync(m6, "w", "x")', () => fs.openSync(root + '/m6', 'w', 'x'));
-say('openSync(m7, "w", "")', () => fs.openSync(root + '/m7', 'w', ''));
-say('openSync(m8, "w", "8")', () => fs.openSync(root + '/m8', 'w', '8'));
-say('openSync(m9, "w", true)', () => fs.openSync(root + '/m9', 'w', true));
-say('openSync(m10, "w", null)', () => { fs.closeSync(fs.openSync(root + '/m10', 'w', null)); out('   mode ' + (fs.statSync(root + '/m10').mode & 0o777).toString(8)); });
+// modes. node before 20 asserts in its C++ on a mode that is not an
+// integer (strings, 1.5, null, past 2^31 — `Open`'s `IsInt32`
+// check); node 20+ validates. The lines compare only where node
+// lives through them
+if (modernNode) {
+  say('openSync(m1, "w", "0o644")', () => fs.openSync(root + '/m1', 'w', '0o644'));
+  say('openSync(m2, "w", "644") mode', () => { fs.closeSync(fs.openSync(root + '/m2', 'w', '644')); out('   mode ' + (fs.statSync(root + '/m2').mode & 0o777).toString(8)); });
+  say('openSync(m3, "w", 1.5)', () => fs.openSync(root + '/m3', 'w', 1.5));
+  say('openSync(m4, "w", 4294967296)', () => fs.openSync(root + '/m4', 'w', 4294967296));
+  say('openSync(m5, "w", -1)', () => fs.openSync(root + '/m5', 'w', -1));
+  say('openSync(m6, "w", "x")', () => fs.openSync(root + '/m6', 'w', 'x'));
+  say('openSync(m7, "w", "")', () => fs.openSync(root + '/m7', 'w', ''));
+  say('openSync(m8, "w", "8")', () => fs.openSync(root + '/m8', 'w', '8'));
+  say('openSync(m9, "w", true)', () => fs.openSync(root + '/m9', 'w', true));
+  say('openSync(m10, "w", null)', () => { fs.closeSync(fs.openSync(root + '/m10', 'w', null)); out('   mode ' + (fs.statSync(root + '/m10').mode & 0o777).toString(8)); });
+}
 say('chmodSync(f, "0640") mode', () => { fs.chmodSync(root + '/f', '0640'); out('   mode ' + (fs.statSync(root + '/f').mode & 0o777).toString(8)); });
 say('chmodSync(f, "0o640")', () => fs.chmodSync(root + '/f', '0o640'));
 say('chmodSync(f, true)', () => fs.chmodSync(root + '/f', true));

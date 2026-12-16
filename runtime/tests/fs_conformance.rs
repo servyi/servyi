@@ -38,10 +38,11 @@ const CASES_DIR: &str = "tests/fs_conformance_cases";
 
 /// The prologue both sides run: the scratch directory, and the one
 /// channel a case answers through.
-fn prologue(root: &Path) -> String {
+fn prologue(root: &Path, modern: bool) -> String {
     format!(
         "var root = {root:?};\n\
          var results = [];\n\
+         var modernNode = {modern};\n\
          function out(line) {{ results.push('' + line); }}\n"
     )
 }
@@ -54,6 +55,7 @@ fn prologue(root: &Path) -> String {
 /// data[, position])` takes them. The cases call the adapters, never
 /// the calls beneath them.
 const NODE_ADAPTERS: &str = "var fs = require('fs');\n\
+var modernNode = parseInt(process.versions.node) >= 20;\n\
 function readSome(fd, len, pos) {\n\
   var buf = Buffer.alloc(len);\n\
   var n = pos === undefined ? fs.readSync(fd, buf, 0, len)\n\
@@ -92,10 +94,10 @@ const OURS_EPILOGUE: &str = "globalThis.out = results.join('\\n');\n";
 
 /// Run one case under a real Node, in its own scratch directory, and
 /// answer the lines the process printed.
-fn node_answer(case: &str, root: &Path) -> Vec<String> {
+fn node_answer(case: &str, name: &str, root: &Path, modern: bool) -> Vec<String> {
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root),
+        prologue = prologue(root, modern),
         adapters = NODE_ADAPTERS,
         case = case,
         epilogue = NODE_EPILOGUE,
@@ -108,7 +110,7 @@ fn node_answer(case: &str, root: &Path) -> Vec<String> {
         .expect("node runs (the suite needs it on PATH)");
     assert!(
         run.status.success(),
-        "node refused the case:\n{}",
+        "node refused the case {name}:\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
     String::from_utf8_lossy(&run.stdout)
@@ -120,7 +122,7 @@ fn node_answer(case: &str, root: &Path) -> Vec<String> {
 /// Run one case under this runtime's engine, in its own scratch
 /// directory, and answer the lines the script left in the global
 /// `out`.
-fn our_answer(case: &str, root: &Path) -> Result<Vec<String>, String> {
+fn our_answer(case: &str, root: &Path, modern: bool) -> Result<Vec<String>, String> {
     let agent = root.parent().expect("a parent").join("agent");
     std::fs::create_dir_all(&agent).expect("the agent directory");
     std::fs::write(agent.join("code.ts"), "var TRANSITIONS = {};").expect("the code is written");
@@ -130,7 +132,7 @@ fn our_answer(case: &str, root: &Path) -> Result<Vec<String>, String> {
     let mut session = engine.attach(ctx).expect("the session");
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root),
+        prologue = prologue(root, modern),
         adapters = OURS_ADAPTERS,
         case = case,
         epilogue = OURS_EPILOGUE,
@@ -246,9 +248,26 @@ fn every_case_answers_what_node_answers() {
         .output()
         .expect("node is on PATH (the comparison suite needs it)");
     assert!(node.status.success(), "node --version failed");
+    // node's own version, asked of node: the major between the `v`
+    // and the first dot, read off the bytes it printed
+    let printed = &node.stdout;
+    let first_dot = printed.iter().position(|byte| *byte == b'.');
+    let major = printed
+        .get(1..first_dot.unwrap_or_default())
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|year| year.parse::<u32>().ok())
+        .unwrap_or_default();
+    let node_is_modern = major >= 20;
 
     let mut divergences = Vec::new();
+    let mut skipped = Vec::new();
     for (name, case) in cases() {
+        // a case may declare a node floor; below it the case is not
+        // the same program node would run
+        if case.contains("requires-node-20+") && !node_is_modern {
+            skipped.push(name);
+            continue;
+        }
         let (node_dir, our_dir) = scratch(&name);
         let node_root = node_dir.path().join("root");
         let our_root = our_dir.path().join("root");
@@ -259,8 +278,8 @@ fn every_case_answers_what_node_answers() {
             seed(&our_root);
         }
 
-        let expected = node_answer(&case, &node_root);
-        match our_answer(&case, &our_root) {
+        let expected = node_answer(&case, &name, &node_root, node_is_modern);
+        match our_answer(&case, &our_root, node_is_modern) {
             Ok(answered) if expected == answered => {}
             Ok(answered) => divergences.push(report(&name, &expected, &answered)),
             Err(failed) => divergences.push(format!(
@@ -274,6 +293,9 @@ fn every_case_answers_what_node_answers() {
         divergences.len(),
         divergences.join("\n")
     );
+    if !skipped.is_empty() {
+        println!("cases pinned to a newer node, not compared here: {skipped:?}");
+    }
 }
 
 /// One divergence, shown line by line: `=` what both say, `<` node

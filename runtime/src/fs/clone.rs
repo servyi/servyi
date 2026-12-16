@@ -5,7 +5,11 @@
 //! second fails `ENOTSUP`; across filesystems both fail `EXDEV`. An
 //! existing destination is refused first where `COPYFILE_EXCL` is set,
 //! and removed first where it is not — so a forced clone that fails
-//! leaves nothing there. Read off libuv's `uv__fs_copyfile` and
+//! leaves nothing there *that this copy made*: a destination that is a
+//! link is neither written through nor removed on failure, where node
+//! empties the file it points at and takes the link away (measured on
+//! node 24.22.3, on a filesystem that cannot clone; node's own doing,
+//! not carried — M33). Read off libuv's `uv__fs_copyfile` and
 //! measured on node 24.22.3, on tmpfs and on a filesystem that clones.
 
 use std::fs::{File, OpenOptions};
@@ -37,9 +41,12 @@ pub(super) enum Shared {
 pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::Result<Shared> {
     let from = File::open(src)?;
     let permissions = from.metadata()?.permissions();
-    // what is there: refused where the copy is exclusive, removed where
-    // it is a file — as libuv does before it makes anything
-    if let Ok(found) = std::fs::symlink_metadata(dest) {
+    // what is there: refused where the copy is exclusive, removed
+    // where it is a file — as libuv does before it makes anything. A
+    // link is neither: the copy goes through it, and a failure must
+    // leave it and what it points at as they stood
+    let found = std::fs::symlink_metadata(dest);
+    if let Ok(found) = &found {
         if exclusive {
             return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
@@ -47,18 +54,27 @@ pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::R
             std::fs::remove_file(dest)?;
         }
     }
+    // no truncation: a clone replaces the whole of the destination,
+    // and a failed one must not have emptied it through a link first
     let to = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(permissions.mode())
         .open(dest)?;
-    // whatever goes wrong from here leaves nothing behind, as libuv
-    // leaves nothing: the destination it made is removed
+    // whatever goes wrong from here leaves nothing behind that this
+    // copy made, as libuv leaves nothing: the destination it made is
+    // removed — a link that was there already is left as it stood, its
+    // target never written (M33; node empties and removes it)
     let shared = share(&from, &to, src, dest, force);
     if shared.is_err() {
         drop(to);
-        let _removed = std::fs::remove_file(dest);
+        let still = std::fs::symlink_metadata(dest);
+        let was_a_link = found
+            .as_ref()
+            .is_ok_and(|found| found.file_type().is_symlink());
+        if !was_a_link && still.is_ok() {
+            let _removed = std::fs::remove_file(dest);
+        }
     }
     shared
 }

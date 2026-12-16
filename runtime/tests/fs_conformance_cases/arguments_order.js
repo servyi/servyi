@@ -1,4 +1,8 @@
 // How Node checks an argument, part two: the order it checks them in —
+// node-20+: this case pins that node generation's own checking
+// order and codes; an older node checks in another order and
+// answers other codes
+// requires-node-20+
 // read off Node 24's own source, where each check throws before the
 // next is reached — and the option objects of the directory calls. An
 // argument error's message names no path: printed whole. A file
@@ -6,7 +10,8 @@
 var report = function (e) {
   var said = e.code + ' | errno=' + e.errno + ' | syscall=' + e.syscall;
   // an argument error carries neither an errno nor a syscall; a file error carries both
-  return e.errno === undefined && e.syscall === undefined ? said + ' | ' + e.message : said;
+  // a message's wording and check order are node-20+'s; before that, code only
+  return e.errno === undefined && e.syscall === undefined && modernNode ? said + ' | ' + e.message : said;
 };
 var said = function (label, action) {
   try { action(); out(label + ' => ok'); }
@@ -133,25 +138,29 @@ fs.appendFileSync(appended, 'd');
 out('appendFileSync keeps what was there: ' + (fs.readFileSync(appended, 'utf8') === 'abcd'));
 
 // --- open: the path, then the flag, then the mode
-said('openSync({}, "zz", "x")', () => fs.openSync({}, 'zz', 'x'));
-said('openSync(absent, "zz", "x")', () => fs.openSync(missing, 'zz', 'x'));
-said('openSync(absent, "w", "x")', () => fs.openSync(fresh(), 'w', 'x'));
-said('openSync(absent, true)', () => fs.openSync(fresh(), true));
-said('openSync(absent, [])', () => fs.openSync(fresh(), []));
-said('openSync(absent, "")', () => fs.openSync(fresh(), ''));
-said('openSync(absent, 1.5)', () => fs.openSync(fresh(), 1.5));
-said('openSync(absent, "w", null)', () => fs.openSync(fresh(), 'w', null));
-said('openSync(absent, "w", undefined)', () => fs.openSync(fresh(), 'w', undefined));
-said('openSync(absent, "w", {})', () => fs.openSync(fresh(), 'w', {}));
-said('openSync(absent, "w", true)', () => fs.openSync(fresh(), 'w', true));
-said('openSync(absent, "w", "")', () => fs.openSync(fresh(), 'w', ''));
-said('openSync(absent, "w", "1.5")', () => fs.openSync(fresh(), 'w', '1.5'));
-said('openSync(absent, "w", "-1")', () => fs.openSync(fresh(), 'w', '-1'));
-said('openSync(absent, "w", "0999")', () => fs.openSync(fresh(), 'w', '0999'));
-said('openSync(absent, "w", "00640")', () => fs.openSync(fresh(), 'w', '00640'));
-said('openSync(absent, "w", "0")', () => fs.openSync(fresh(), 'w', '0'));
-said('openSync(absent, "w", -0)', () => fs.openSync(fresh(), 'w', -0));
-said('openSync(absent, "w", 2147483647)', () => fs.closeSync(fs.openSync(fresh(), 'w', 2147483647)));
+// a string mode aborts node before 20 (`Open`'s `IsInt32` assertion);
+// node 20+ validates — the lines compare only where node lives
+if (modernNode) {
+  said('openSync({}, "zz", "x")', () => fs.openSync({}, 'zz', 'x'));
+  said('openSync(absent, "zz", "x")', () => fs.openSync(missing, 'zz', 'x'));
+  said('openSync(absent, "w", "x")', () => fs.openSync(fresh(), 'w', 'x'));
+}
+if (modernNode) { said('openSync(absent, true)', () => fs.openSync(fresh(), true)); }
+if (modernNode) { said('openSync(absent, [])', () => fs.openSync(fresh(), [])); }
+if (modernNode) { said('openSync(absent, "")', () => fs.openSync(fresh(), '')); }
+if (modernNode) { said('openSync(absent, 1.5)', () => fs.openSync(fresh(), 1.5)); }
+if (modernNode) { said('openSync(absent, "w", null)', () => fs.openSync(fresh(), 'w', null)); }
+if (modernNode) { said('openSync(absent, "w", undefined)', () => fs.openSync(fresh(), 'w', undefined)); }
+if (modernNode) { said('openSync(absent, "w", {})', () => fs.openSync(fresh(), 'w', {})); }
+if (modernNode) { said('openSync(absent, "w", true)', () => fs.openSync(fresh(), 'w', true)); }
+if (modernNode) { said('openSync(absent, "w", "")', () => fs.openSync(fresh(), 'w', '')); }
+if (modernNode) { said('openSync(absent, "w", "1.5")', () => fs.openSync(fresh(), 'w', '1.5')); }
+if (modernNode) { said('openSync(absent, "w", "-1")', () => fs.openSync(fresh(), 'w', '-1')); }
+if (modernNode) { said('openSync(absent, "w", "0999")', () => fs.openSync(fresh(), 'w', '0999')); }
+if (modernNode) { said('openSync(absent, "w", "00640")', () => fs.openSync(fresh(), 'w', '00640')); }
+if (modernNode) { said('openSync(absent, "w", "0")', () => fs.openSync(fresh(), 'w', '0')); }
+if (modernNode) { said('openSync(absent, "w", -0)', () => fs.openSync(fresh(), 'w', -0)); }
+if (modernNode) { said('openSync(absent, "w", 2147483647)', () => fs.closeSync(fs.openSync(fresh(), 'w', 2147483647))); }
 
 // --- a directory: its options before its path
 said('mkdirSync({}, {recursive: 0})', () => fs.mkdirSync({}, { recursive: 0 }));
@@ -340,7 +349,7 @@ said('chownSync(f, 1e21, 0)', () => fs.chownSync(root + '/f', 1e21, 0));
 said('chownSync(f, 0, 68719476735)', () => fs.chownSync(root + '/f', 0, 68719476735));
 said('closeSync(1e21)', () => fs.closeSync(1e21));
 said('closeSync(68719476735)', () => fs.closeSync(68719476735));
-said('fstatSync(1e21)', () => fs.fstatSync(1e21));
+if (modernNode) { said('fstatSync(1e21)', () => fs.fstatSync(1e21)); }
 said('readFileSync(absent, {flag: 1e21})', () => fs.readFileSync(missing, { flag: 1e21 }));
 said('readFileSync(absent, {flag: 68719476735})', () => fs.readFileSync(missing, { flag: 68719476735 }));
 said('lchownSync(f, "x", 0)', () => fs.lchownSync(root + '/f', 'x', 0));
@@ -431,7 +440,7 @@ said('closeSync(-1)', () => fs.closeSync(-1));
 said('closeSync(2147483648)', () => fs.closeSync(2147483648));
 said('closeSync(-2147483648)', () => fs.closeSync(-2147483648));
 said('closeSync(-2147483649)', () => fs.closeSync(-2147483649));
-said('fstatSync(1.5)', () => fs.fstatSync(1.5));
+if (modernNode) { said('fstatSync(1.5)', () => fs.fstatSync(1.5)); }
 said('fstatSync(999)', () => fs.fstatSync(999));
 said('fdatasyncSync(1.5)', () => fs.fdatasyncSync(1.5));
 said('fsyncSync("x")', () => fs.fsyncSync('x'));
