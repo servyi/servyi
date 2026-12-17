@@ -13,7 +13,7 @@ fs.symlinkSync(root + '/d/inner', root + '/linner');
 fs.symlinkSync(root + '/d', root + '/ld2');
 function trycp(name, a, b, opts) {
   try { fs.cpSync(a, b, opts); out(name + ' no-throw'); }
-  catch (e) { out(name + ' ' + e.code + ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === b)); }
+  catch (e) { out(name + ' ' + e.code + (nodeReportsCopyErrno ? ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === b) : '')); }
 }
 trycp('file->its-dir', root + '/src/a', root + '/src');
 trycp('dir no-recursive', root + '/src', root + '/plain');

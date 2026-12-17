@@ -6,12 +6,20 @@
 // it names is the source or the destination.
 var ARGUMENT_ERRORS = { ERR_INVALID_ARG_TYPE: 1, ERR_INVALID_ARG_VALUE: 1, ERR_OUT_OF_RANGE: 1, ERR_INCOMPATIBLE_OPTION_PAIR: 1 };
 var report = function (e, src, dest) {
-  // node-18's own copy errors carry an errno, a syscall and a path the
-  // node-24 ones do not, and its ENOTSUP names copyfile where node 24
-  // names cp — the code is the version-stable part, as with the
-  // messages
-  if (!modernNode && (e.code === 'ERR_FS_CP_NON_DIR_TO_DIR' || e.code === 'ERR_FS_CP_EINVAL' || e.code === 'ERR_FS_CP_EEXIST' || e.code === 'ERR_FS_CP_DIR_TO_NON_DIR' || e.code === 'ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY' || e.code === 'ERR_FS_EISDIR' || e.code === 'ENOTSUP' || e.code === 'EXDEV')) return e.code;
-  if (!modernNode && e.code === 'ENOTSUP') return e.code;
+  // node's own copy refusals: node 18.19.1 throws them from JavaScript
+  // with the errno, the syscall and the path; the checks node 24 moved
+  // into C++ throw them bare — EEXIST stayed in JavaScript and carries
+  // them, and ENOTSUP and EXDEV are the kernel's own and always do.
+  // The code is the version-stable part of the family; the rest
+  // compares only where the node at hand reports it, probed at the
+  // suite's start (M36)
+  if (!nodeReportsCopyErrno && (e.code === 'ERR_FS_CP_NON_DIR_TO_DIR' || e.code === 'ERR_FS_CP_EINVAL' || e.code === 'ERR_FS_CP_DIR_TO_NON_DIR' || e.code === 'ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY' || e.code === 'ERR_FS_EISDIR')) return e.code;
+  // the rest of the family diverges across the generations in its own
+  // shape: EEXIST is thrown by node 18 from the child file copy (the
+  // path is the child's own), by node 24 at the directory; ENOTSUP and
+  // EXDEV name copyfile on 18 and cp on 24 — code-only where node is
+  // 18, compared whole where it is not
+  if (!modernNode && (e.code === 'ERR_FS_CP_EEXIST' || e.code === 'ENOTSUP' || e.code === 'EXDEV')) return e.code;
   var said = e.code + ' | errno=' + e.errno + ' | syscall=' + e.syscall;
   // a message's wording is node-20+'s; before that, code only
   if (ARGUMENT_ERRORS[e.code] === 1) return modernNode ? said + ' | ' + e.message : said;

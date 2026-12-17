@@ -21,25 +21,57 @@ use servyi_runtime::engine::{Engine, Session};
 /// Where the pin scripts live, beside this file.
 const PIN_SCRIPTS_DIR: &str = "tests/fs_divergence_pins";
 
-/// The prologue both sides run.
-fn prologue(root: &Path) -> String {
+/// Whether the node at hand reports its own copy refusals with the
+/// errno, the syscall and the path: node 18.19.1's JavaScript throws
+/// them so, the checks node 24 moved into C++ throw them bare. The
+/// pins compare the whole shape only where the node at hand reports
+/// it (M36).
+fn node_reports_copy_errno() -> bool {
+    let held = tempfile::tempdir().expect("the probe's directory");
+    let dir = held.path().join("d");
+    std::fs::create_dir_all(&dir).expect("the probe's directory is made");
+    let source = held.path().join("f");
+    std::fs::write(&source, b"x").expect("the probe's file is written");
+    let script = "const fs = require('fs'); \
+const root = process.argv[1]; \
+try { fs.cpSync(root + '/f', root + '/d'); } \
+catch (e) { \
+  process.stdout.write(\
+    e.errno === undefined || e.syscall === undefined || \
+    e.path === undefined ? 'bare' : 'full'); \
+}";
+    let run = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(held.path())
+        .output()
+        .expect("node runs the probe");
+    assert!(run.status.success(), "node refused the probe");
+    String::from_utf8_lossy(&run.stdout).trim() == "full"
+}
+
+/// The prologue both sides run: the pin's scratch root, the results
+/// channel, and whether the node at hand reports its copy refusals'
+/// own shape — the pins compare the whole shape only where it does.
+fn prologue(root: &Path, copy_errno: bool) -> String {
     format!(
         "var root = {root:?};\n\
          var results = [];\n\
+         var nodeReportsCopyErrno = {copy_errno};\n\
          function out(line) {{ results.push('' + line); }}\n"
     )
 }
 
 /// Run one pin script under Node; `None` is Node crashing, `Some` is
 /// the lines it printed.
-fn node_answer(name: &str, root: &Path) -> Option<Vec<String>> {
+fn node_answer(name: &str, root: &Path, copy_errno: bool) -> Option<Vec<String>> {
     let script = std::fs::read_to_string(pin_path(name)).expect("the pin script is read");
     let driver = root.parent().expect("a parent").join("driver.js");
     std::fs::write(
         &driver,
         format!(
             "var fs = require('fs');\n{}\n{}\nconsole.log(results.join('\\n'));",
-            prologue(root),
+            prologue(root, copy_errno),
             script
         ),
     )
@@ -60,7 +92,7 @@ fn node_answer(name: &str, root: &Path) -> Option<Vec<String>> {
 }
 
 /// Run one pin script under this engine.
-fn our_answer(name: &str, root: &Path) -> Vec<String> {
+fn our_answer(name: &str, root: &Path, copy_errno: bool) -> Vec<String> {
     let script = std::fs::read_to_string(pin_path(name)).expect("the pin script is read");
     let agent = root.parent().expect("a parent").join("agent");
     std::fs::create_dir_all(&agent).expect("the agent directory");
@@ -73,7 +105,7 @@ fn our_answer(name: &str, root: &Path) -> Vec<String> {
     let mut session: Session = engine.attach(ctx).expect("the session");
     let ran = session.eval(&format!(
         "{}\n{}\nglobalThis.out = results.join('\\n');",
-        prologue(root),
+        prologue(root, copy_errno),
         script
     ));
     assert!(ran.is_ok(), "the pin {name} itself failed here: {ran:?}");
@@ -116,6 +148,7 @@ fn every_pin_matches_node_or_node_crashes() {
     pins.sort();
     assert!(!pins.is_empty(), "no pins in {}", dir.display());
 
+    let copy_errno = node_reports_copy_errno();
     for name in pins {
         let node_dir = tempfile::tempdir().expect("node's scratch");
         let our_dir = tempfile::tempdir().expect("the engine's scratch");
@@ -124,10 +157,10 @@ fn every_pin_matches_node_or_node_crashes() {
         std::fs::create_dir_all(&node_root).expect("node's scratch is made");
         std::fs::create_dir_all(&our_root).expect("the engine's scratch is made");
 
-        match node_answer(&name, &node_root) {
+        match node_answer(&name, &node_root, copy_errno) {
             // Node ran without dying: the answers must be the same
             Some(expected) => {
-                let answered = our_answer(&name, &our_root);
+                let answered = our_answer(&name, &our_root, copy_errno);
                 assert_eq!(
                     expected, answered,
                     "the pin {name}: this runtime's answer differs from Node's"
@@ -136,7 +169,7 @@ fn every_pin_matches_node_or_node_crashes() {
             // Node crashed: this runtime must not — it answers
             // something, anything, without dying
             None => {
-                let _answered = our_answer(&name, &our_root);
+                let _answered = our_answer(&name, &our_root, copy_errno);
             }
         }
     }

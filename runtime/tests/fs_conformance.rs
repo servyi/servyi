@@ -38,12 +38,13 @@ const CASES_DIR: &str = "tests/fs_conformance_cases";
 
 /// The prologue both sides run: the scratch directory, and the one
 /// channel a case answers through.
-fn prologue(root: &Path, modern: bool, skips: bool) -> String {
+fn prologue(root: &Path, modern: bool, skips: bool, copy_errno: bool) -> String {
     format!(
         "var root = {root:?};\n\
          var results = [];\n\
          var modernNode = {modern};\n\
          var skipsNondigits = {skips};\n\
+         var nodeReportsCopyErrno = {copy_errno};\n\
          function out(line) {{ results.push('' + line); }}\n"
     )
 }
@@ -95,10 +96,17 @@ const OURS_EPILOGUE: &str = "globalThis.out = results.join('\\n');\n";
 
 /// Run one case under a real Node, in its own scratch directory, and
 /// answer the lines the process printed.
-fn node_answer(case: &str, name: &str, root: &Path, modern: bool, skips: bool) -> Vec<String> {
+fn node_answer(
+    case: &str,
+    name: &str,
+    root: &Path,
+    modern: bool,
+    skips: bool,
+    copy_errno: bool,
+) -> Vec<String> {
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root, modern, skips),
+        prologue = prologue(root, modern, skips, copy_errno),
         adapters = NODE_ADAPTERS,
         case = case,
         epilogue = NODE_EPILOGUE,
@@ -123,7 +131,13 @@ fn node_answer(case: &str, name: &str, root: &Path, modern: bool, skips: bool) -
 /// Run one case under this runtime's engine, in its own scratch
 /// directory, and answer the lines the script left in the global
 /// `out`.
-fn our_answer(case: &str, root: &Path, modern: bool, skips: bool) -> Result<Vec<String>, String> {
+fn our_answer(
+    case: &str,
+    root: &Path,
+    modern: bool,
+    skips: bool,
+    copy_errno: bool,
+) -> Result<Vec<String>, String> {
     let agent = root.parent().expect("a parent").join("agent");
     std::fs::create_dir_all(&agent).expect("the agent directory");
     std::fs::write(agent.join("code.ts"), "var TRANSITIONS = {};").expect("the code is written");
@@ -133,7 +147,7 @@ fn our_answer(case: &str, root: &Path, modern: bool, skips: bool) -> Result<Vec<
     let mut session = engine.attach(ctx).expect("the session");
     let script = format!(
         "{prologue}{adapters}{case}{epilogue}",
-        prologue = prologue(root, modern, skips),
+        prologue = prologue(root, modern, skips, copy_errno),
         adapters = OURS_ADAPTERS,
         case = case,
         epilogue = OURS_EPILOGUE,
@@ -262,6 +276,36 @@ fn node_skips_nondigits() -> bool {
     std::fs::read(&probe).is_ok_and(|written| !written.is_empty())
 }
 
+/// Whether the node at hand reports its own copy refusals with the
+/// errno, the syscall and the path: node 18.19.1's JavaScript throws
+/// them so; the checks node 24 moved into C++ throw them bare (EEXIST
+/// alone stayed in JavaScript and carries them). The version-stable
+/// part of the family is the code — the rest compares only where the
+/// node at hand says it, probed here (M36).
+fn node_reports_copy_errno() -> bool {
+    let held = tempfile::tempdir().expect("the probe's directory");
+    let dir = held.path().join("d");
+    std::fs::create_dir_all(&dir).expect("the probe's directory is made");
+    let source = held.path().join("f");
+    std::fs::write(&source, b"x").expect("the probe's file is written");
+    let script = "const fs = require('fs'); \
+const root = process.argv[1]; \
+try { fs.cpSync(root + '/f', root + '/d'); } \
+catch (e) { \
+  process.stdout.write(\
+    e.errno === undefined || e.syscall === undefined || \
+    e.path === undefined ? 'bare' : 'full'); \
+}";
+    let run = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(held.path())
+        .output()
+        .expect("node runs the probe");
+    assert!(run.status.success(), "node refused the probe");
+    String::from_utf8_lossy(&run.stdout).trim() == "full"
+}
+
 #[test]
 fn every_case_answers_what_node_answers() {
     // the suite measures against the real thing: it needs node
@@ -281,6 +325,7 @@ fn every_case_answers_what_node_answers() {
         .unwrap_or_default();
     let node_is_modern = major >= 20;
     let node_skips_nondigits = node_skips_nondigits();
+    let node_reports_copy_errno = node_reports_copy_errno();
 
     let mut divergences = Vec::new();
     let mut skipped = Vec::new();
@@ -307,8 +352,15 @@ fn every_case_answers_what_node_answers() {
             &node_root,
             node_is_modern,
             node_skips_nondigits,
+            node_reports_copy_errno,
         );
-        match our_answer(&case, &our_root, node_is_modern, node_skips_nondigits) {
+        match our_answer(
+            &case,
+            &our_root,
+            node_is_modern,
+            node_skips_nondigits,
+            node_reports_copy_errno,
+        ) {
             Ok(answered) if expected == answered => {}
             Ok(answered) => divergences.push(report(&name, &expected, &answered)),
             Err(failed) => divergences.push(format!(
