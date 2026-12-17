@@ -2576,3 +2576,69 @@ fn a_plain_copy_still_truncates_through_a_link() {
         .file_type()
         .is_symlink());
 }
+
+#[test]
+fn the_standard_streams_are_not_the_scripts() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // the table never lends 0, 1 or 2: a call on one is refused, not
+    // aliased to the first file it holds — a `saturating_sub` once
+    // made `closeSync(0)` close the first open file (found in review,
+    // 2026-12-16)
+    session
+        .eval(
+            "fs.writeFileSync(root + '/held.txt', '12345'); \
+             var fd = fs.openSync(root + '/held.txt', 'r');",
+        )
+        .expect("the setup runs");
+    for small in [0, 1, 2] {
+        let report = caught(&mut session, &format!("fs.fstatSync({small})"));
+        assert_eq!(report, "EBADF|-9|fstat|undefined", "fd {small}");
+        let written = caught(&mut session, &format!("fs.writeSync({small}, 'x')"));
+        assert_eq!(written, "EBADF|-9|write|undefined", "fd {small}");
+    }
+    // the file the table does hold is untouched, and still readable
+    holds(&mut session, "fs.fstatSync(fd).size === 5");
+    holds(
+        &mut session,
+        "fs.readFileSync(root + '/held.txt', 'utf8') === '12345'",
+    );
+    // and a close of the small number closed nothing
+    let report = caught(&mut session, "fs.closeSync(0)");
+    assert_eq!(report, "EBADF|-9|close|undefined");
+    holds(&mut session, "fs.fstatSync(fd).size === 5");
+}
+
+#[test]
+fn flag_bits_outside_the_kernels_range_are_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/f.txt', 'x');")
+        .expect("the setup runs");
+    // beyond an int32, each way — a range error carries no syscall
+    for bits in ["2147483648", "-2147483649"] {
+        let report = caught(
+            &mut session,
+            &format!("fs.openSync(root + '/f.txt', {bits})"),
+        );
+        assert_eq!(
+            report, "ERR_OUT_OF_RANGE|undefined|undefined|undefined",
+            "{bits}"
+        );
+    }
+    // the number as Node writes it: plain, for node separates only
+    // past an unsigned int's width
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.openSync(root + '/f.txt', 2147483648); } catch (e) { return e.message; } })()",
+    );
+    assert!(
+        message.contains("Received 2147483648"),
+        "the number is written as Node writes it: {message}"
+    );
+}

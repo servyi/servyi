@@ -213,7 +213,6 @@ pub(super) fn copy_file<'a>(
             false,
             mode & clone::COPYFILE_FICLONE_FORCE != 0,
         )
-        .map(|_shared| ())
     } else {
         std::fs::copy(&src, &dest).map(|_copied| ())
     };

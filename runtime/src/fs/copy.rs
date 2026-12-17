@@ -507,20 +507,18 @@ fn file(
         // another writes over what is there, whatever it says. A
         // destination that was there is written over by the path that
         // names `cp`; a new one by `copyFileSync`
-        clone::copy(src, dest, false, mode & clone::COPYFILE_FICLONE_FORCE != 0)
-            .map(|_shared| ())
-            .map_err(|error| {
-                between(
-                    error,
-                    if dest_there.is_some() {
-                        SYS_CP
-                    } else {
-                        SYS_COPYFILE
-                    },
-                    src,
-                    dest,
-                )
-            })
+        clone::copy(src, dest, false, mode & clone::COPYFILE_FICLONE_FORCE != 0).map_err(|error| {
+            between(
+                error,
+                if dest_there.is_some() {
+                    SYS_CP
+                } else {
+                    SYS_COPYFILE
+                },
+                src,
+                dest,
+            )
+        })
     } else {
         std::fs::copy(src, dest)
             .map(|_copied| ())

@@ -147,12 +147,10 @@ pub(super) fn parse_flags(flags: &str) -> Result<OpenFlags, FsError> {
     Ok(parsed)
 }
 
-/// The numeric `O_*` bits, as flags. A number outside the kernel's
-/// range is refused, as Node refuses it.
+/// The numeric `O_*` bits, as flags. The range is the caller's to
+/// check — `open_flags` refuses what lies outside it, with the number
+/// as Node writes it.
 pub(super) fn bits_flags(bits: i64) -> Result<OpenFlags, FsError> {
-    if !FLAG_BITS_RANGE.contains(&bits) {
-        return Err(flags_out_of_range(&bits.to_string()));
-    }
     Ok(OpenFlags {
         read: bits & i64::from(libc::O_RDWR) != 0 || bits & i64::from(libc::O_WRONLY) == 0,
         write: bits & i64::from(libc::O_WRONLY) != 0 || bits & i64::from(libc::O_RDWR) != 0,

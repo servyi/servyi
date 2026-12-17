@@ -1,6 +1,9 @@
 //! The descriptor table: what `openSync` handed out and not yet
 //! given back. It lives in the host, one per engine. A freed slot is
 //! lent out again — the table is small and the numbering is its own.
+//! The standard streams are not the script's: the numbers 0, 1 and 2
+//! are reserved (Node's fd table starts its own lending there) and a
+//! call on one is refused, for this table never lent it.
 
 use std::fs::File;
 use std::io;
@@ -25,7 +28,7 @@ pub(crate) struct FdTable {
 }
 
 /// The first descriptor `openSync` hands out: 0, 1 and 2 are the
-/// standard streams, as in Node.
+/// standard streams, as in Node — reserved, never lent.
 const FIRST_DESCRIPTOR: u32 = 3;
 
 impl FdTable {
@@ -55,10 +58,16 @@ impl FdTable {
         work(open).map_err(|e| io_error(e, syscall, &open.path))
     }
 
-    /// The table's own slot for a descriptor's number.
+    /// The table's own slot for a descriptor's number. The numbers
+    /// below the first it lends are not its: refused, not aliased to
+    /// its first slot (a `saturating_sub` made `closeSync(0)` close
+    /// the first open file — found in review, 2026-12-16).
     pub(super) fn slot(&self, fd: i64, syscall: &'static str) -> Result<usize, FsError> {
         let fd = u32::try_from(fd).map_err(|_| bad_fd(syscall))?;
-        let slot = usize::try_from(fd.saturating_sub(FIRST_DESCRIPTOR)).unwrap_or(usize::MAX);
+        if fd < FIRST_DESCRIPTOR {
+            return Err(bad_fd(syscall));
+        }
+        let slot = (fd - FIRST_DESCRIPTOR) as usize;
         if slot >= self.slots.len() {
             return Err(bad_fd(syscall));
         }

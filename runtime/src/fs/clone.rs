@@ -25,20 +25,10 @@ pub(super) const COPYFILE_FICLONE_FORCE: i32 = 4;
 /// Both bits: a copy that asks for a clone, one way or the other.
 pub(super) const CLONE_BITS: i32 = COPYFILE_FICLONE | COPYFILE_FICLONE_FORCE;
 
-/// What a copy with a clone bit made.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Shared {
-    /// The data blocks are the source's own.
-    Cloned,
-    /// A copy of the bytes: the filesystem does not clone, and the mode
-    /// let one stand in.
-    Copied,
-}
-
 /// Copy `src` onto `dest` as the clone bits of `mode` ask. `exclusive`
 /// refuses a destination that is there; `force` is the
 /// `COPYFILE_FICLONE_FORCE` bit.
-pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::Result<Shared> {
+pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::Result<()> {
     let from = File::open(src)?;
     let permissions = from.metadata()?.permissions();
     // what is there: refused where the copy is exclusive, removed
@@ -81,7 +71,7 @@ pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::R
 
 /// The clone itself, on two open files; where the filesystem cannot and
 /// the mode lets one, a copy of the bytes stands in.
-fn share(from: &File, to: &File, src: &str, dest: &str, force: bool) -> io::Result<Shared> {
+fn share(from: &File, to: &File, src: &str, dest: &str, force: bool) -> io::Result<()> {
     let to_fd = to.as_raw_fd();
     let from_fd = from.as_raw_fd();
     let request = libc::FICLONE as libc::c_ulong;
@@ -90,7 +80,7 @@ fn share(from: &File, to: &File, src: &str, dest: &str, force: bool) -> io::Resu
     let answer = unsafe { libc::ioctl(to_fd, request, from_fd) };
     let cloned = answer == 0;
     if cloned {
-        return Ok(Shared::Cloned);
+        return Ok(());
     }
     let refused = io::Error::last_os_error();
     match refused.raw_os_error() {
@@ -101,7 +91,7 @@ fn share(from: &File, to: &File, src: &str, dest: &str, force: bool) -> io::Resu
         }
         Some(errno) if cannot_clone(errno) => {
             let _copied = std::fs::copy(src, dest)?;
-            Ok(Shared::Copied)
+            Ok(())
         }
         _ => Err(refused),
     }
