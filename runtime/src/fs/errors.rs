@@ -21,7 +21,9 @@ use super::*;
 /// the makers in this file: an error without one has none, not an empty
 /// one.
 pub(super) struct FsError {
-    code: &'static str,
+    /// `None` for Node's raw `TypeError`s, which carry no code at
+    /// all — the thrown object then has no `code` property.
+    code: Option<&'static str>,
     message: String,
     errno: Option<i64>,
     syscall: Option<&'static str>,
@@ -35,7 +37,20 @@ impl FsError {
     /// no `syscall` and no path.
     pub(super) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: Some(code),
+            message: message.into(),
+            errno: None,
+            syscall: None,
+            path: None,
+            dest: None,
+        }
+    }
+
+    /// Node's raw `TypeError`: no code, none of the rest, the message
+    /// alone.
+    pub(super) fn new_uncoded(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
             message: message.into(),
             errno: None,
             syscall: None,
@@ -387,10 +402,18 @@ pub(super) fn len_beyond_safe(received: &str) -> FsError {
 /// A `cpSync` of a directory without `recursive`: Node's own error,
 /// which carries neither an errno nor a syscall.
 pub(super) fn directory_without_recursive(source: &str) -> FsError {
-    FsError::new(
+    // node's own error for it (measured on node 18): errno 22,
+    // syscall cp, its own message, the source as the path
+    let mut error = FsError::new(
         DIRECTORY_IS_A_DIRECTORY_CODE,
-        format!("Recursive option not enabled, cannot copy a directory: {source}{PATH_SEPARATOR}"),
-    )
+        format!(
+            "Path is a directory: cp returned EISDIR ({source} is a directory (not copied)) {source}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(source.to_string());
+    error
 }
 
 /// The code of the copy's refusals, and of the one that is a system
@@ -401,6 +424,13 @@ const COPY_FILE_ONTO_DIRECTORY_CODE: &str = "ERR_FS_CP_NON_DIR_TO_DIR";
 const COPY_DIRECTORY_ONTO_FILE_CODE: &str = "ERR_FS_CP_DIR_TO_NON_DIR";
 const COPY_LINK_ONTO_OWN_SUBTREE_CODE: &str = "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY";
 const COPY_PIPE_CODE: &str = "ERR_FS_CP_FIFO_PIPE";
+const COPY_SOCKET_CODE: &str = "ERR_FS_CP_SOCKET";
+/// Node's message for options of null, read off the null itself.
+const NULL_OPTIONS_REASON: &str = "Cannot read properties of null (reading 'bigint')";
+/// Node's un-negated errnos for its own copy errors (measured, M35).
+const CP_DIR_ERRNO: i64 = 20;
+const CP_FILE_ERRNO: i64 = 21;
+const CP_EINVAL_ERRNO: i64 = 22;
 
 /// A `cpSync` onto something that is there, with `force` off and
 /// `errorOnExist` on: Node's own error, shaped as a system error's —
@@ -419,56 +449,118 @@ pub(super) fn copy_target_exists(dest: &str) -> FsError {
 
 /// A file onto a directory: refused, whatever `force` says.
 pub(super) fn cannot_overwrite_directory(dest: &str, src: &str) -> FsError {
-    FsError::new(
+    let mut error = FsError::new(
         COPY_FILE_ONTO_DIRECTORY_CODE,
-        format!("Cannot overwrite directory {dest} with non-directory {src}"),
-    )
+        format!(
+            "Cannot overwrite non-directory with directory: cp returned \
+             ENOTDIR (cannot overwrite non-directory {src} with directory \
+             {dest}) {dest}"
+        ),
+    );
+    error.errno = Some(CP_DIR_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
 }
 
 /// A directory onto what is no directory: refused, whatever `force`
 /// says.
 pub(super) fn cannot_overwrite_file(dest: &str, src: &str) -> FsError {
-    FsError::new(
+    let mut error = FsError::new(
         COPY_DIRECTORY_ONTO_FILE_CODE,
-        format!("Cannot overwrite non-directory {dest} with directory {src}"),
-    )
+        format!(
+            "Cannot overwrite directory with non-directory: cp returned \
+             EISDIR (cannot overwrite directory {src} with non-directory \
+             {dest}) {dest}"
+        ),
+    );
+    error.errno = Some(CP_FILE_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
 }
 
 /// A path onto itself.
 pub(super) fn copy_same(path: &str) -> FsError {
-    FsError::new(
+    let mut error = FsError::new(
         COPY_REFUSED_CODE,
-        format!("src and dest cannot be the same {path}"),
-    )
+        format!(
+            "Invalid src or dest: cp returned EINVAL \
+             (src and dest cannot be the same) {path}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(path.to_string());
+    error
 }
 
-/// A directory into its own subtree.
-pub(super) fn copy_into_itself(src: &str, dest: &str) -> FsError {
-    FsError::new(
+/// A path into its own subtree — a directory literally, or the target
+/// a copied link resolves to. The message names the two paths node
+/// names; the error's own path is where the copy was headed.
+pub(super) fn copy_into_itself(src: &str, dest: &str, path: &str) -> FsError {
+    let mut error = FsError::new(
         COPY_REFUSED_CODE,
-        format!("Cannot copy {src}{PATH_SEPARATOR} to a subdirectory of self {dest}"),
-    )
+        format!(
+            "Invalid src or dest: cp returned EINVAL (cannot copy {src} \
+             to a subdirectory of self {dest}) {path}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(path.to_string());
+    error
 }
 
-/// A link to a directory onto a link into that directory.
-pub(super) fn copy_link_into_itself(src: &str, dest: &str) -> FsError {
-    FsError::new(
-        COPY_REFUSED_CODE,
-        format!("cannot copy {src} to a subdirectory of self {dest}"),
-    )
-}
-
-/// A link onto one that leads into the source's own subtree.
-pub(super) fn copy_over_link_into_itself(dest: &str, src: &str) -> FsError {
-    FsError::new(
+/// A copied link whose target sits inside the destination link's
+/// target: refusing is what keeps the copy from unlinking its own
+/// source. The message names the two resolved targets.
+pub(super) fn copy_link_onto_own_subtree(
+    dest_target: &str,
+    src_target: &str,
+    dest: &str,
+) -> FsError {
+    let mut error = FsError::new(
         COPY_LINK_ONTO_OWN_SUBTREE_CODE,
-        format!("cannot overwrite {dest} with {src}"),
-    )
+        format!(
+            "Cannot overwrite symlink in subdirectory of self: cp returned \
+             EINVAL (cannot overwrite {dest_target} with {src_target}) {dest}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
 }
 
-/// A pipe or a socket: not copied.
+/// A pipe: not copied.
 pub(super) fn cannot_copy_pipe(dest: &str) -> FsError {
-    FsError::new(COPY_PIPE_CODE, format!("Cannot copy a FIFO pipe: {dest}"))
+    let mut error = FsError::new(
+        COPY_PIPE_CODE,
+        format!(
+            "Cannot copy a FIFO pipe: cp returned EINVAL \
+             (cannot copy a FIFO pipe: {dest}) {dest}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
+}
+
+/// A socket: not copied either, and named as its own refusal.
+pub(super) fn cannot_copy_socket(dest: &str) -> FsError {
+    let mut error = FsError::new(
+        COPY_SOCKET_CODE,
+        format!(
+            "Cannot copy a socket file: cp returned EINVAL \
+             (cannot copy a socket file: {dest}) {dest}"
+        ),
+    );
+    error.errno = Some(CP_EINVAL_ERRNO);
+    error.syscall = Some(SYS_CP);
+    error.path = Some(dest.to_string());
+    error
 }
 
 /// An `rmSync` of a directory without `recursive`: Node's own error,
@@ -482,6 +574,14 @@ pub(super) fn directory_refused_by_rm(path: &str) -> FsError {
     error.syscall = Some(SYS_RM);
     error.path = Some(path.to_string());
     error
+}
+
+/// Node's own TypeError for null options — it reads a property off
+/// null and dies; the mirroring law carries the throw (measured on
+/// node 18 and 24.22.3: `Cannot read properties of null (reading
+/// 'bigint')`, no code, no errno, no syscall).
+pub(super) fn null_options(syscall: &'static str) -> FsError {
+    FsError::new_uncoded(NULL_OPTIONS_REASON).syscall(syscall)
 }
 
 /// A path with a null byte in it, as Node reports one: no syscall was
@@ -522,7 +622,9 @@ pub(super) fn throw<'a>(
 ) -> Tagged<'a, Value> {
     state.handle_scope(|scope| {
         let object = plain_object(vm, heap, &scope);
-        set_string(vm, heap, &scope, object, CODE_PROPERTY, error.code);
+        if let Some(code) = error.code {
+            set_string(vm, heap, &scope, object, CODE_PROPERTY, code);
+        }
         if let Some(errno) = error.errno {
             set_number(vm, heap, &scope, object, ERRNO_PROPERTY, errno as f64);
         }

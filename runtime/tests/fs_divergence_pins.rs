@@ -1,0 +1,143 @@
+//! The divergence pins (the mirroring law, M35): every place this
+//! runtime's answer differs from Node's — kept, because Node aborts
+//! there and this runtime must not, or fixed, now mirrored — runs
+//! Node first: Node crashes and no comparison happens, the pin
+//! asserting only that this runtime also runs without dying; Node
+//! answers and the answer must be the same, so a change in Node
+//! turns the pin red and this runtime follows.
+//
+// The script sources below are test data; they are the one class the
+// inline_literal policy exempts via allow.
+#![allow(unknown_lints)] // plain clippy does not know the driver's lints
+#![allow(inline_literal)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use servyi_runtime::context::ContextStore;
+use servyi_runtime::context_id::ContextId;
+use servyi_runtime::engine::{Engine, Session};
+
+/// Where the pin scripts live, beside this file.
+const PIN_SCRIPTS_DIR: &str = "tests/fs_divergence_pins";
+
+/// The prologue both sides run.
+fn prologue(root: &Path) -> String {
+    format!(
+        "var root = {root:?};\n\
+         var results = [];\n\
+         function out(line) {{ results.push('' + line); }}\n"
+    )
+}
+
+/// Run one pin script under Node; `None` is Node crashing, `Some` is
+/// the lines it printed.
+fn node_answer(name: &str, root: &Path) -> Option<Vec<String>> {
+    let script = std::fs::read_to_string(pin_path(name)).expect("the pin script is read");
+    let driver = root.parent().expect("a parent").join("driver.js");
+    std::fs::write(
+        &driver,
+        format!(
+            "var fs = require('fs');\n{}\n{}\nconsole.log(results.join('\\n'));",
+            prologue(root),
+            script
+        ),
+    )
+    .expect("the driver is written");
+    let run = Command::new("node")
+        .arg(&driver)
+        .output()
+        .expect("node runs (the pins need it on PATH)");
+    if !run.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .map(|line| line.to_string())
+            .collect(),
+    )
+}
+
+/// Run one pin script under this engine.
+fn our_answer(name: &str, root: &Path) -> Vec<String> {
+    let script = std::fs::read_to_string(pin_path(name)).expect("the pin script is read");
+    let agent = root.parent().expect("a parent").join("agent");
+    std::fs::create_dir_all(&agent).expect("the agent directory");
+    std::fs::write(agent.join("code.ts"), "var TRANSITIONS = {};").expect("the code is written");
+    let store = std::sync::Arc::new(
+        ContextStore::open(root.parent().expect("a parent")).expect("the store"),
+    );
+    let engine = Engine::new(store).expect("the engine");
+    let ctx = ContextId::root().new_child();
+    let mut session: Session = engine.attach(ctx).expect("the session");
+    let ran = session.eval(&format!(
+        "{}\n{}\nglobalThis.out = results.join('\\n');",
+        prologue(root),
+        script
+    ));
+    assert!(ran.is_ok(), "the pin {name} itself failed here: {ran:?}");
+    session
+        .global_text("out")
+        .expect("the host reads the property")
+        .expect("the pin answered")
+        .lines()
+        .map(|line| line.to_string())
+        .collect()
+}
+
+fn pin_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(PIN_SCRIPTS_DIR)
+        .join(format!("{name}.js"))
+}
+
+#[test]
+fn every_pin_matches_node_or_node_crashes() {
+    let node = Command::new("node")
+        .arg("--version")
+        .output()
+        .expect("node is on PATH (the pins need it)");
+    assert!(node.status.success(), "node --version failed");
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(PIN_SCRIPTS_DIR);
+    let mut pins = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("the pin directory") {
+        let path = entry.expect("a pin entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("js") {
+            pins.push(
+                path.file_stem()
+                    .expect("a pin name")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    pins.sort();
+    assert!(!pins.is_empty(), "no pins in {}", dir.display());
+
+    for name in pins {
+        let node_dir = tempfile::tempdir().expect("node's scratch");
+        let our_dir = tempfile::tempdir().expect("the engine's scratch");
+        let node_root = node_dir.path().join("root");
+        let our_root = our_dir.path().join("root");
+        std::fs::create_dir_all(&node_root).expect("node's scratch is made");
+        std::fs::create_dir_all(&our_root).expect("the engine's scratch is made");
+
+        match node_answer(&name, &node_root) {
+            // Node ran without dying: the answers must be the same
+            Some(expected) => {
+                let answered = our_answer(&name, &our_root);
+                assert_eq!(
+                    expected, answered,
+                    "the pin {name}: this runtime's answer differs from Node's"
+                );
+            }
+            // Node crashed: this runtime must not — it answers
+            // something, anything, without dying
+            None => {
+                let _answered = our_answer(&name, &our_root);
+            }
+        }
+    }
+}

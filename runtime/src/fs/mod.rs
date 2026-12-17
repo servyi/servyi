@@ -315,7 +315,6 @@ const BYTES_ENCODING: &str = "buffer";
 const UTF8_DASHED: &str = "utf-8";
 /// The units of the two-byte encodings, as they lie in a file.
 const BYTES_PER_UNIT: usize = 2;
-const PATH_SEPARATOR: &str = "/";
 const FILTER_OPTION: &str = "filter";
 const VERBATIM_SYMLINKS_OPTION: &str = "verbatimSymlinks";
 const ERROR_ON_EXIST_OPTION: &str = "errorOnExist";

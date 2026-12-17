@@ -1404,11 +1404,14 @@ fn cp_copies_links_as_links_and_directory_modes() {
         &mut session,
         "fs.lstatSync(root + '/one-link').isSymbolicLink() === true",
     );
-    // a directory without recursive is Node's own refusal: its code and
-    // its message, and nothing else on the error — no errno, no
-    // syscall, no path (measured on node 24)
+    // a directory without recursive is Node's own refusal, now in
+    // node's full shape: errno 22, syscall cp, the source as the
+    // path (the mirroring law; measured on node 18)
     let report = caught(&mut session, "fs.cpSync(root + '/sm', root + '/plain')");
-    assert_eq!(report, "ERR_FS_EISDIR|undefined|undefined|undefined");
+    assert_eq!(
+        report,
+        format!("ERR_FS_EISDIR|22|cp|{}/sm", dir.path_string())
+    );
 }
 
 #[test]
@@ -2165,16 +2168,18 @@ fn a_copy_follows_its_options() {
         ),
         format!("ERR_FS_CP_EEXIST|17|cp|{}/there", dir.path_string())
     );
+    // the mirroring law: node's own shape — errno 20, syscall cp,
+    // the destination as the path (measured on node 18)
     assert_eq!(
         caught(&mut session, "fs.cpSync(root + '/src/a', root + '/src')"),
-        "ERR_FS_CP_NON_DIR_TO_DIR|undefined|undefined|undefined"
+        format!("ERR_FS_CP_NON_DIR_TO_DIR|20|cp|{}/src", dir.path_string())
     );
     assert_eq!(
         caught(
             &mut session,
             "fs.cpSync(root + '/src', root + '/src/inside', { recursive: true })"
         ),
-        "ERR_FS_CP_EINVAL|undefined|undefined|undefined"
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/src/inside", dir.path_string())
     );
     assert_eq!(
         caught(
@@ -2223,6 +2228,269 @@ fn a_copy_follows_its_options() {
     );
     assert_eq!(thrown, "refused by the filter");
     holds(&mut session, "fs.existsSync(root + '/z') === false");
+}
+
+#[test]
+fn a_copy_of_links_refuses_as_node_refuses() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/d/inner', { recursive: true }); \
+             fs.writeFileSync(root + '/d/inner/f', 'x'); \
+             fs.writeFileSync(root + '/f', 'y'); \
+             fs.symlinkSync(root + '/f', root + '/lf'); \
+             fs.symlinkSync(root + '/f', root + '/lf2'); \
+             fs.symlinkSync(root + '/d/inner/f', root + '/lfile-in-d'); \
+             fs.symlinkSync(root + '/d', root + '/ld'); \
+             fs.symlinkSync(root + '/d/inner', root + '/linner'); \
+             fs.symlinkSync(root + '/d', root + '/ld2'); \
+             fs.symlinkSync(root + '/nowhere', root + '/dang');",
+        )
+        .expect("the tree of links is made");
+
+    // two links onto the same target: node refuses the copy as one
+    // into itself, whatever the target is (measured on node 18: both
+    // the directory target and the file one)
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/ld2', root + '/ld', { recursive: true })"
+        ),
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/ld", dir.path_string())
+    );
+    assert_eq!(
+        caught(&mut session, "fs.cpSync(root + '/lf', root + '/lf2')"),
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/lf2", dir.path_string())
+    );
+    // a directory's target onto a link into that directory
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/ld', root + '/linner', { recursive: true })"
+        ),
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/linner", dir.path_string())
+    );
+    // a link whose target sits inside the destination link's target:
+    // the refusal that keeps the copy from unlinking its own source
+    assert_eq!(
+        caught(
+            &mut session,
+            "fs.cpSync(root + '/lfile-in-d', root + '/ld', { recursive: true })"
+        ),
+        format!(
+            "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY|22|cp|{}/ld",
+            dir.path_string()
+        )
+    );
+    // the messages carry the two resolved targets, as node's own
+    // wording does (measured, M35)
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/ld2', root + '/ld', { recursive: true }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Invalid src or dest: cp returned EINVAL (cannot copy {}/d to a subdirectory of self {}/d) {}/ld",
+            dir.path_string(),
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/lfile-in-d', root + '/ld', { recursive: true }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Cannot overwrite symlink in subdirectory of self: cp returned EINVAL (cannot overwrite {}/d with {}/d/inner/f) {}/ld",
+            dir.path_string(),
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+}
+
+#[test]
+fn a_copy_of_the_same_file_by_its_inode_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval("fs.writeFileSync(root + '/f', 'y');")
+        .expect("the file is made");
+    // a hardlink: the same file by its inode, another name for it
+    std::fs::hard_link(dir.path().join("f"), dir.path().join("fhard")).expect("the hardlink");
+    std::os::unix::fs::symlink(dir.path().join("f"), dir.path().join("lf")).expect("the link");
+
+    // node refuses the same file twice over by its inode — a hardlink
+    // counts, a link does not (measured on node 18)
+    assert_eq!(
+        caught(&mut session, "fs.cpSync(root + '/f', root + '/fhard')"),
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/fhard", dir.path_string())
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/f', root + '/fhard'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Invalid src or dest: cp returned EINVAL (src and dest cannot be the same) {}/fhard",
+            dir.path_string()
+        )
+    );
+    // a link is not the file it points at: the copy goes through —
+    // node removes the link and copies onto the new path
+    holds(
+        &mut session,
+        "(function () { fs.cpSync(root + '/f', root + '/lf'); \
+         return fs.readFileSync(root + '/lf', 'utf8') === 'y' \
+           && fs.lstatSync(root + '/lf').isSymbolicLink() === false; })()",
+    );
+    // a link that leads nowhere is removed and replaced, not written
+    // through (measured: node's unlink-then-copy)
+    session
+        .eval("fs.symlinkSync(root + '/nowhere', root + '/dang');")
+        .expect("the dangling link is made");
+    holds(
+        &mut session,
+        "(function () { fs.cpSync(root + '/f', root + '/dang'); \
+         return fs.readFileSync(root + '/dang', 'utf8') === 'y' \
+           && fs.lstatSync(root + '/dang').isSymbolicLink() === false; })()",
+    );
+}
+
+#[test]
+fn a_copy_of_a_device_or_a_socket_is_node_s_own_answer() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    // a device copies as it copies a file: its bytes, with its own
+    // mode (measured on node 18: /dev/null becomes an empty 0666 file)
+    holds(
+        &mut session,
+        "(function () { fs.cpSync('/dev/null', root + '/nullcopy'); \
+         return fs.readFileSync(root + '/nullcopy', 'utf8') === '' \
+           && (fs.statSync(root + '/nullcopy').mode & 0o777) === 0o666; })()",
+    );
+    // a socket is not copied: its own refusal, node's own shape
+    // (measured on node 18: ERR_FS_CP_SOCKET, errno 22, syscall cp,
+    // the destination as the path)
+    let socket = dir.path().join("sock");
+    // held: dropping the listener would take the socket file with it
+    let held = std::os::unix::net::UnixListener::bind(&socket).expect("the socket is bound");
+    let _held = held;
+    let socket = socket.to_string_lossy().into_owned();
+    assert_eq!(
+        caught(
+            &mut session,
+            &format!("fs.cpSync({socket:?}, root + '/plain')")
+        ),
+        format!("ERR_FS_CP_SOCKET|22|cp|{}/plain", dir.path_string())
+    );
+    let message = text(
+        &mut session,
+        &format!(
+            "'' + (function () {{ try {{ fs.cpSync({socket:?}, root + '/plain'); }} catch (e) {{ return e.message; }} }})()"
+        ),
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Cannot copy a socket file: cp returned EINVAL (cannot copy a socket file: {}/plain) {}/plain",
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+}
+
+#[test]
+fn a_copy_refusals_message_is_node_s_own_wording() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let engine = engine_on(dir.path());
+    let mut session = rooted(dir.path(), &engine);
+
+    session
+        .eval(
+            "fs.mkdirSync(root + '/d'); \
+             fs.writeFileSync(root + '/f', 'y'); \
+             fs.writeFileSync(root + '/g', 'z'); \
+             fs.mkdirSync(root + '/d/inner', { recursive: true });",
+        )
+        .expect("the tree is made");
+
+    // each refusal's message, whole, as node says it (measured on
+    // node 18, the mirroring law's own record)
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/f', root + '/d'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Cannot overwrite non-directory with directory: cp returned ENOTDIR (cannot overwrite non-directory {}/f with directory {}/d) {}/d",
+            dir.path_string(),
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/d', root + '/f'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Cannot overwrite directory with non-directory: cp returned EISDIR (cannot overwrite directory {}/d with non-directory {}/f) {}/f",
+            dir.path_string(),
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/d', root + '/d/inner', { recursive: true }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Invalid src or dest: cp returned EINVAL (cannot copy {}/d to a subdirectory of self {}/d/inner) {}/d/inner",
+            dir.path_string(),
+            dir.path_string(),
+            dir.path_string()
+        )
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/f', root + '/g', { errorOnExist: true, force: false }); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Target already exists: cp returned EEXIST ({} already exists) {}",
+            dir.path().join("g").to_string_lossy(),
+            dir.path().join("g").to_string_lossy()
+        )
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/d', root + '/plain'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Path is a directory: cp returned EISDIR ({} is a directory (not copied)) {}",
+            dir.path().join("d").to_string_lossy(),
+            dir.path().join("d").to_string_lossy()
+        )
+    );
 }
 
 #[test]
@@ -2502,7 +2770,7 @@ fn a_copy_asks_the_filesystem_to_clone_as_its_mode_says() {
 }
 
 #[test]
-fn a_failed_forced_clone_leaves_a_link_and_its_target() {
+fn a_failed_forced_clone_mirrors_node() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let engine = engine_on(dir.path());
     let mut session = rooted(dir.path(), &engine);
@@ -2531,18 +2799,18 @@ fn a_failed_forced_clone_leaves_a_link_and_its_target() {
         .expect("the refusal");
     assert_eq!(report, "ENOTSUP|copyfile");
 
-    // the bug this fixes: node, failing here, removes the link and
-    // empties the file it pointed at. This runtime leaves both as
-    // they stood (M33)
+    // the mirroring law (M35): node, failing here, removes the link
+    // and empties the file it pointed at — and so does this runtime,
+    // the destruction included (M33's kindness is reverted)
     assert!(
-        std::fs::symlink_metadata(scratch.join("dest"))
-            .expect("the link is still there")
-            .file_type()
-            .is_symlink(),
-        "the destination is still the link"
+        !std::fs::symlink_metadata(scratch.join("dest")).is_ok(),
+        "the destination is gone, as node takes the link away"
     );
-    let kept = std::fs::read(&target).expect("the target is still there");
-    assert_eq!(kept, b"THE TARGET", "the file it pointed at kept its text");
+    let emptied = std::fs::read(&target).expect("the target is still a file");
+    assert_eq!(
+        emptied, b"",
+        "the file it pointed at is emptied, as node empties it"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

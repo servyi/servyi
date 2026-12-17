@@ -24,8 +24,8 @@ use vm::{
 use super::args::{dest_argument, option, own_flag, own_flag_or, own_options, path, Place};
 use super::clone;
 use super::errors::{
-    cannot_copy_pipe, cannot_overwrite_directory, cannot_overwrite_file, copy_into_itself,
-    copy_link_into_itself, copy_over_link_into_itself, copy_same, copy_target_exists,
+    cannot_copy_pipe, cannot_copy_socket, cannot_overwrite_directory, cannot_overwrite_file,
+    copy_into_itself, copy_link_onto_own_subtree, copy_same, copy_target_exists,
     directory_without_recursive, filter_not_a_function, incompatible_options, io_error,
     io_error_to, not_a, not_whole, out_of_range, throw, FsError,
 };
@@ -402,34 +402,110 @@ fn check_paths(src: &str, dest: &str, options: &CopyOptions<'_>) -> Result<(), S
     let src_is_dir = followed.is_dir();
     let from = resolve_path(Path::new(src));
     let onto = resolve_path(Path::new(dest));
-    if from == onto {
-        return Err(Stopped::Named(copy_same(dest)));
-    }
-    if src_is_dir && is_under(&from, &onto) {
-        return Err(Stopped::Named(copy_into_itself(src, dest)));
-    }
-    // what the destination is: nothing, or one of the two refusals
+    // what the destination is: nothing, or one of the two looks
     let dest_own = std::fs::symlink_metadata(dest);
     let dest_own = match dest_own {
         Ok(metadata) => Some(metadata),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(system(e, SYS_LSTAT, dest)),
     };
-    match dest_own {
-        Some(dest_metadata) if !src_is_dir && dest_metadata.is_dir() => {
-            return Err(Stopped::Named(cannot_overwrite_directory(dest, src)));
+    // what the destination leads to, when it leads anywhere at all
+    let dest_followed = match &dest_own {
+        Some(dest_metadata) if dest_metadata.file_type().is_symlink() => {
+            // a link that leads nowhere, or one whose look the kernel
+            // refused: nothing there, as far as a look that follows
+            // can tell
+            std::fs::metadata(dest).ok()
         }
-        Some(dest_metadata) if src_is_dir && !dest_metadata.is_dir() => {
+        other => other.clone(),
+    };
+    // the source as the options count it, and the destination the same
+    // way: the pair node compares when it refuses the same file twice
+    // over — by its inode, so a hardlink of the source refuses too
+    let (counted_src, counted_dest) = if options.dereference {
+        (&followed, dest_followed.as_ref())
+    } else {
+        (&own, dest_own.as_ref())
+    };
+    if let Some(counted_dest) = counted_dest {
+        if identical(counted_src, counted_dest) {
+            return Err(Stopped::Named(copy_same(dest)));
+        }
+    }
+    if let Some(dest_metadata) = &dest_own {
+        let dest_lstat_is_dir = dest_metadata.is_dir();
+        let dest_lstat_is_link = dest_metadata.file_type().is_symlink();
+        // a directory onto what is no directory: node 18 counts the
+        // destination as lstat sees it — a link is no directory — and
+        // node 24 as what it leads to; each refusal stands
+        if src_is_dir
+            && ((!src_is_link && !dest_lstat_is_dir)
+                || dest_followed
+                    .as_ref()
+                    .is_some_and(|metadata| !metadata.is_dir()))
+        {
             return Err(Stopped::Named(cannot_overwrite_file(dest, src)));
         }
-        _ => {}
+        // what is no directory onto a directory: both refuse; a link
+        // onto a link is left to the link's own checks, which name the
+        // refusal as node 18 does
+        if !own.is_dir() && dest_lstat_is_dir && !(src_is_link && dest_lstat_is_link) {
+            return Err(Stopped::Named(cannot_overwrite_directory(dest, src)));
+        }
     }
+    if src_is_dir && is_under(&from, &onto) {
+        return Err(Stopped::Named(copy_into_itself(src, dest, dest)));
+    }
+    // the destination's parents, walked: any one of them the same file
+    // as the source is a copy into the source's own subtree, whatever
+    // the spelling of the path says
+    check_parent_paths(src, counted_src, dest)?;
     // last, the one check the options can answer: a directory needs
     // `recursive` — and so does a link that is to be followed
     if !options.recursive && (src_is_dir || (options.dereference && src_is_link)) {
         return Err(Stopped::Named(directory_without_recursive(src)));
     }
     Ok(())
+}
+
+/// Whether two metadata describe the same file, as node counts two
+/// paths the same: the device and the inode, both of them.
+fn identical(one: &Metadata, other: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    one.ino() != 0 && one.ino() == other.ino() && one.dev() == other.dev()
+}
+
+/// Node's walk of the destination's parents: the source, counted as
+/// the options count it, against each of them — a link in the
+/// destination's own spelling hides the subtree the same way.
+fn check_parent_paths(src: &str, counted_src: &Metadata, dest: &str) -> Result<(), Stopped> {
+    let src_parent = resolve_path(Path::new(src).parent().unwrap_or(Path::new("")));
+    let mut dest_parent = resolve_path(Path::new(dest).parent().unwrap_or(Path::new("")));
+    loop {
+        if dest_parent == src_parent || dest_parent.as_path() == Path::new(ROOT_DIRECTORY) {
+            return Ok(());
+        }
+        match std::fs::metadata(&dest_parent) {
+            // a parent that leads nowhere ends the walk
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(system(e, SYS_STAT, &dest_parent.to_string_lossy()));
+            }
+            Ok(parent_metadata) => {
+                if identical(counted_src, &parent_metadata) {
+                    return Err(Stopped::Named(copy_into_itself(src, dest, dest)));
+                }
+            }
+        }
+        let Some(up) = dest_parent.parent() else {
+            return Ok(());
+        };
+        let up = resolve_path(up);
+        if up == dest_parent {
+            return Ok(());
+        }
+        dest_parent = up;
+    }
 }
 
 /// The destination's missing parents, made as Node makes them.
@@ -467,17 +543,70 @@ fn take(
             src,
         ));
     };
+    // node copies a device as it copies a file
+    use std::os::unix::fs::FileTypeExt as _;
+    let file_type = src_metadata.file_type();
     if src_metadata.is_dir() {
         return directory(tools, src, dest, options, &src_metadata, dest_there);
     }
-    if src_metadata.file_type().is_symlink() {
+    if file_type.is_symlink() {
         return link(src, dest, options, dest_there);
     }
-    if src_metadata.is_file() {
+    if src_metadata.is_file() || file_type.is_char_device() || file_type.is_block_device() {
         return file(src, dest, options, dest_there, mode);
     }
-    // what is neither: a pipe, a socket — Node's own refusal
+    // what is neither: a socket refuses as its own, a pipe as its own
+    if file_type.is_socket() {
+        return Err(Stopped::Named(cannot_copy_socket(dest)));
+    }
     Err(Stopped::Named(cannot_copy_pipe(dest)))
+}
+
+/// Whether `src` is a device node, as node copies one: its bytes read
+/// and written, whatever reading it yields.
+fn is_device(src: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(src).is_ok_and(|metadata| {
+        let file_type = metadata.file_type();
+        file_type.is_char_device() || file_type.is_block_device()
+    })
+}
+
+/// A device, copied as node copies one: the bytes it reads, written to
+/// a file made with the device's own mode.
+fn copy_device(src: &str, dest: &str) -> Result<(), Stopped> {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = std::fs::metadata(src)
+        .map(|metadata| metadata.permissions().mode() & DEVICE_MODE_MASK)
+        .map_err(|error| system(error, SYS_STAT, src))?;
+    let mut source = std::fs::File::open(src).map_err(|error| system(error, SYS_OPEN, src))?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(dest)
+        .map_err(|error| system(error, SYS_OPEN, dest))?;
+    let mut buffer = [DEVICE_COPY_ZERO; DEVICE_COPY_CHUNK];
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| system(error, SYS_READ, src))?;
+        if read == 0 {
+            break;
+        }
+        target
+            .write_all(&buffer[..read])
+            .map_err(|error| system(error, SYS_WRITE, dest))?;
+    }
+    // the mode is set, not left to the umask: node chmods the copy
+    // to the device's own
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode))
+        .map_err(|error| system(error, SYS_CHMOD, dest))
 }
 
 /// A file onto `dest`: its bytes with its mode. A `dest` that is there
@@ -501,30 +630,41 @@ fn file(
             }
             return Ok(());
         }
+        // node removes what is there before copying over it: the copy
+        // is a new file, not a write through whatever the destination
+        // was — a link is replaced, not followed (measured on both
+        // generations)
+        std::fs::remove_file(dest).map_err(|error| system(error, SYS_UNLINK, dest))?;
     }
-    let copied = if mode & clone::CLONE_BITS != 0 {
+    // node copies a device as it copies a file: the bytes it reads,
+    // with the device's own mode (measured: `/dev/null` copies as an
+    // empty 0666 file, both generations)
+    if is_device(src) {
+        copy_device(src, dest)?;
+    } else if mode & clone::CLONE_BITS != 0 {
         // the exclusive bit is nothing here: node's copy of one file onto
         // another writes over what is there, whatever it says. A
         // destination that was there is written over by the path that
         // names `cp`; a new one by `copyFileSync`
-        clone::copy(src, dest, false, mode & clone::COPYFILE_FICLONE_FORCE != 0).map_err(|error| {
-            between(
-                error,
-                if dest_there.is_some() {
-                    SYS_CP
-                } else {
-                    SYS_COPYFILE
-                },
-                src,
-                dest,
-            )
-        })
+        clone::copy(src, dest, false, mode & clone::COPYFILE_FICLONE_FORCE != 0).map_err(
+            |error| {
+                between(
+                    error,
+                    if dest_there.is_some() {
+                        SYS_CP
+                    } else {
+                        SYS_COPYFILE
+                    },
+                    src,
+                    dest,
+                )
+            },
+        )?;
     } else {
         std::fs::copy(src, dest)
             .map(|_copied| ())
-            .map_err(|error| between(error, SYS_COPYFILE, src, dest))
-    };
-    copied?;
+            .map_err(|error| between(error, SYS_COPYFILE, src, dest))?;
+    }
     if options.preserve_timestamps {
         keep_times(src, dest)?;
     }
@@ -641,25 +781,30 @@ fn link(
                             .to_string_lossy()
                             .into_owned()
                     };
-                    if resolve_path(Path::new(&resolved)) == resolve_path(Path::new(&resolved_onto))
-                    {
-                        return Err(Stopped::Named(copy_same(dest)));
+                    // the destination's target inside the source's
+                    // target — or the two the same — refuses the copy
+                    if is_under(Path::new(&resolved), Path::new(&resolved_onto)) {
+                        return Err(Stopped::Named(copy_into_itself(
+                            &resolved,
+                            &resolved_onto,
+                            dest,
+                        )));
                     }
                     // where the destination leads, if anywhere: a link
                     // that leads nowhere fails here
                     let onto_metadata =
                         std::fs::metadata(dest).map_err(|error| system(error, SYS_STAT, dest))?;
-                    let src_is_dir = std::fs::metadata(src).is_ok_and(|metadata| metadata.is_dir());
-                    if src_is_dir && is_under(Path::new(&resolved), Path::new(&resolved_onto)) {
-                        return Err(Stopped::Named(copy_link_into_itself(
-                            &resolved,
-                            &resolved_onto,
-                        )));
-                    }
+                    // the source's target inside the destination's
+                    // target: refusing is what keeps the copy from
+                    // unlinking its own source
                     if onto_metadata.is_dir()
                         && is_under(Path::new(&resolved_onto), Path::new(&resolved))
                     {
-                        return Err(Stopped::Named(copy_over_link_into_itself(dest, &resolved)));
+                        return Err(Stopped::Named(copy_link_onto_own_subtree(
+                            &resolved_onto,
+                            &resolved,
+                            dest,
+                        )));
                     }
                     std::fs::remove_file(dest).map_err(|error| system(error, SYS_UNLINK, dest))?;
                     make_link(&resolved, dest)
@@ -725,5 +870,11 @@ fn is_under(base: &Path, path: &Path) -> bool {
 }
 
 const ROOT_DIRECTORY: &str = "/";
+/// The device copy reads in these.
+const DEVICE_COPY_CHUNK: usize = 64 * 1024;
+/// A device's mode, as the copy keeps it: the permission bits.
+const DEVICE_MODE_MASK: u32 = 0o7777;
+/// The buffer starts empty.
+const DEVICE_COPY_ZERO: u8 = 0;
 /// `utimensat` without a flag: the times of what the path names.
 const TIMES_OF_THE_PATH: libc::c_int = 0;

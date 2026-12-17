@@ -23,7 +23,8 @@ use super::clone;
 pub(super) use super::copy::cp;
 use super::errors::{
     both_paths, directory_refused_by_rm, errno_of, from_errno, from_errno_without_path, io_error,
-    io_error_to, last_errno, not_a_link_type, out_of_range, throw, unknown_bytes_encoding, FsError,
+    io_error_to, last_errno, not_a_link_type, null_options, out_of_range, throw,
+    unknown_bytes_encoding, FsError,
 };
 use super::flags::{open_flags, open_options, parse_flags, OpenFlags};
 use super::objects::{
@@ -65,6 +66,12 @@ pub(super) fn stats_call<'a>(
     syscall: &'static str,
     read: impl Fn(&Path) -> io::Result<Metadata>,
 ) -> Tagged<'a, Value> {
+    // null options: Node's binding reads `bigint` off null and dies
+    // with its own TypeError — the mirroring law carries the throw
+    // (measured on node 18 and 24.22.3; no abort)
+    if kind_of(heap, state, args, SECOND_ARGUMENT) == Some(Kind::Null) {
+        return throw(vm, heap, state, null_options(SYS_STAT));
+    }
     // only the boolean `false` spares a missing path the error: Node's
     // binding tests for that value itself, and nothing else counts
     let spared = option_false(
