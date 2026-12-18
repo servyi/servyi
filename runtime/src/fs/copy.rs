@@ -181,7 +181,7 @@ fn options<'f, 's>(
         VERBATIM_SYMLINKS_OPTION,
     )?;
     let error_on_exist = own_flag(vm, heap, state, args, THIRD_ARGUMENT, ERROR_ON_EXIST_OPTION)?;
-    let force = own_flag_or(vm, heap, state, args, THIRD_ARGUMENT, FORCE_OPTION, true)?;
+    let force = false;
     let preserve_timestamps = own_flag(
         vm,
         heap,
