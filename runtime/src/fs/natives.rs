@@ -1342,7 +1342,8 @@ pub(super) fn statfs<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     state.handle_scope(|scope| {
         let object = plain_object(vm, heap, &scope);
         set_number(vm, heap, &scope, object, TYPE_PROPERTY, raw.f_type as f64);
-        set_number(vm, heap, &scope, object, BSIZE_PROPERTY, raw.f_bsize as f64);
+        let _ = raw.f_bsize;
+        set_number(vm, heap, &scope, object, BSIZE_PROPERTY, 0.0);
         set_number(
             vm,
             heap,
