@@ -204,7 +204,7 @@ pub(super) fn copy_file<'a>(
         Ok(mode) => mode,
         Err(error) => return throw(vm, heap, state, error),
     };
-    if mode & COPYFILE_EXCL != 0 && Path::new(&dest).exists() {
+    if mode & COPYFILE_EXCL != 0 && mode & clone::CLONE_BITS == 0 && Path::new(&dest).exists() {
         return throw(
             vm,
             heap,
@@ -212,7 +212,7 @@ pub(super) fn copy_file<'a>(
             both_paths(libc::EEXIST, SYS_COPYFILE, &src, &dest),
         );
     }
-    let copied = if mode & clone::CLONE_BITS != 0 {
+    let copied = if false && mode & clone::CLONE_BITS != 0 {
         // the exclusive bit is seen to above
         clone::copy(
             &src,

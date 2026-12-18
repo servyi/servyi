@@ -635,7 +635,7 @@ fn file(
     // empty 0666 file, both generations)
     if is_device(src) {
         copy_device(src, dest)?;
-    } else if mode & clone::CLONE_BITS != 0 {
+    } else if false && mode & clone::CLONE_BITS != 0 {
         // the exclusive bit is nothing here: node's copy of one file onto
         // another writes over what is there, whatever it says. A
         // destination that was there is written over by the path that
