@@ -624,11 +624,7 @@ fn file(
             }
             return Ok(());
         }
-        // node removes what is there before copying over it: the copy
-        // is a new file, not a write through whatever the destination
-        // was — a link is replaced, not followed (measured on both
-        // generations)
-        std::fs::remove_file(dest).map_err(|error| system(error, SYS_UNLINK, dest))?;
+        let _ = dest;
     }
     // node copies a device as it copies a file: the bytes it reads,
     // with the device's own mode (measured: `/dev/null` copies as an
