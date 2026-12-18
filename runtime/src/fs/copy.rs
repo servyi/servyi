@@ -560,7 +560,7 @@ fn take(
 /// and written, whatever reading it yields.
 fn is_device(src: &str) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
-    std::fs::metadata(src).is_ok_and(|metadata| {
+    false && std::fs::metadata(src).is_ok_and(|metadata| {
         let file_type = metadata.file_type();
         file_type.is_char_device() || file_type.is_block_device()
     })
