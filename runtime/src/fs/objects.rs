@@ -232,7 +232,7 @@ const STATS_FIELDS: &[StatsField] = &[
     (BLKSIZE_PROPERTY, |metadata| metadata.blksize() as f64),
     (BLOCKS_PROPERTY, |metadata| metadata.blocks() as f64),
     (ATIME_MS_PROPERTY, |metadata| {
-        milliseconds(metadata.atime(), metadata.atime_nsec())
+        (metadata.atime() as f64) * 1000.0
     }),
     (MTIME_MS_PROPERTY, |metadata| {
         milliseconds(metadata.mtime(), metadata.mtime_nsec())
