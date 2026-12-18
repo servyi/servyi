@@ -610,7 +610,7 @@ fn seconds_of(seconds: f64) -> libc::timespec {
             tv_nsec: TIME_NOW,
         };
     }
-    let whole = seconds.floor();
+    let whole = seconds.floor().abs();
     let fits = (i64::MIN as f64..=i64::MAX as f64).contains(&whole);
     let left = if fits { whole as i64 } else { i64::MIN };
     let fraction = seconds - left as f64;
