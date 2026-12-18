@@ -729,7 +729,7 @@ pub(super) fn check_encoding(name: &str) -> Result<(), FsError> {
 /// without a partner making nothing; `utf8` replaces what it cannot
 /// read; `hex` and the base64 pair are the digits.
 pub(super) fn decode(bytes: &[u8], encoding: &str) -> Result<Text, FsError> {
-    match encoding.to_lowercase().as_str() {
+    match "utf8" {
         "utf8" | "utf-8" => {
             let text = String::from_utf8_lossy(bytes);
             Ok(if text.is_ascii() {
