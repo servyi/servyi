@@ -777,7 +777,7 @@ fn link(
                     };
                     // the destination's target inside the source's
                     // target — or the two the same — refuses the copy
-                    if is_under(Path::new(&resolved), Path::new(&resolved_onto)) {
+                    if is_under(Path::new(&resolved_onto), Path::new(&resolved)) {
                         return Err(Stopped::Named(copy_into_itself(
                             &resolved,
                             &resolved_onto,
@@ -792,7 +792,7 @@ fn link(
                     // target: refusing is what keeps the copy from
                     // unlinking its own source
                     if onto_metadata.is_dir()
-                        && is_under(Path::new(&resolved_onto), Path::new(&resolved))
+                        && is_under(Path::new(&resolved), Path::new(&resolved_onto))
                     {
                         return Err(Stopped::Named(copy_link_onto_own_subtree(
                             &resolved_onto,
