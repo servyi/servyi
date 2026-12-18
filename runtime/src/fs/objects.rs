@@ -153,7 +153,7 @@ pub(super) fn set_number(
     value: f64,
 ) {
     let property = name_handle(vm, heap, scope, name);
-    let number = scope.handle(heap.new_number(value));
+    let number = scope.handle(Smi::new(value as i64).into_tagged());
     let _defined = Object::define_own_property_ordinary(
         heap,
         scope,
