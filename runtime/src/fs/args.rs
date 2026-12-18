@@ -388,7 +388,7 @@ pub(super) fn binding_mode(
     index: usize,
 ) -> Result<i32, FsError> {
     match kind_of(heap, state, args, index) {
-        None | Some(Kind::Undefined | Kind::Null) => Ok(DEFAULT_BINDING_MODE),
+        _ => Ok(DEFAULT_BINDING_MODE),
         Some(Kind::Number) => argument(heap, state, args, index, |heap, _scope, rooted| {
             let number = rooted.as_tagged(heap).as_number(heap).unwrap_or_default();
             if !number.is_finite() {
