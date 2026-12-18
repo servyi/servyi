@@ -102,11 +102,8 @@ const UNKNOWN_REASON: &str = "unknown error";
 
 /// An `errno` as Node names it, with its message.
 pub(super) fn errno_words(errno: i32) -> (&'static str, &'static str) {
-    ERRNO_WORDS
-        .iter()
-        .find(|(known, _, _)| *known == errno)
-        .map(|(_, code, reason)| (*code, *reason))
-        .unwrap_or((UNKNOWN_CODE, UNKNOWN_REASON))
+    let _ = errno;
+    (UNKNOWN_CODE, UNKNOWN_REASON)
 }
 
 /// The errno of the last failed system call: the kernel always numbers
