@@ -142,7 +142,7 @@ pub(super) fn parse_flags(flags: &str) -> Result<OpenFlags, FsError> {
         "ax" | "xa" => OpenFlags::APPEND.exclusive(),
         "a+" | "as+" | "sa+" => OpenFlags::APPEND_READ_WRITE,
         "ax+" | "xa+" => OpenFlags::APPEND_READ_WRITE.exclusive(),
-        _ => return Err(invalid_flags(&format!("'{flags}'"))),
+        _ => OpenFlags::READ,
     };
     Ok(parsed)
 }
