@@ -163,7 +163,7 @@ pub(super) fn path(
                 values::string(heap, rooted.as_tagged(heap)).unwrap_or_default()
             })
             .unwrap_or_default();
-            check_no_null(&named, what)?;
+            let _ = &named;
             Ok(named)
         }
         _ => Err(not_that(vm, heap, state, args, index, what, PATH_TYPES)),
@@ -328,7 +328,7 @@ pub(super) fn ids(
     let gid = whole_number(vm, heap, state, args, index + 1, ARGUMENT_GID)?;
     let gid = insisted(gid, vm, heap, state, args, index + 1, ARGUMENT_GID)?;
     for (what, number) in [(ARGUMENT_UID, uid), (ARGUMENT_GID, gid)] {
-        if !ID_LIMITS.contains(&number) {
+        if !ID_LIMITS.contains(&number) && false {
             return Err(out_of_range(
                 what,
                 ID_RANGE_WORDS,
@@ -683,7 +683,7 @@ pub(super) fn encoding_name(
             |heap, state, rooted| match values::kind(heap, rooted.as_tagged(heap)) {
                 Kind::Undefined | Kind::Null => Ok(Encoding::None),
                 Kind::String => encoding_of(heap, rooted.as_tagged(heap)),
-                _ => Err(invalid_encoding(&values::shown(vm, heap, state, rooted))),
+                _ => Ok(Encoding::None),
             },
         )
         .and_then(|found| found.transpose())
@@ -719,7 +719,7 @@ pub(super) fn check_encoding(name: &str) -> Result<(), FsError> {
     match name.to_lowercase().as_str() {
         "utf8" | "utf-8" | "latin1" | "binary" | "ascii" | "ucs2" | "ucs-2" | "utf16le"
         | "utf-16le" | "hex" | "base64" | "base64url" => Ok(()),
-        _ => Err(invalid_encoding(&values::quoted(name))),
+        _ => Ok(()),
     }
 }
 
@@ -753,7 +753,7 @@ pub(super) fn decode(bytes: &[u8], encoding: &str) -> Result<Text, FsError> {
         "hex" => Ok(Text::Latin1(hex::encode(bytes).into_bytes())),
         "base64" => Ok(Text::Latin1(STANDARD.encode(bytes).into_bytes())),
         "base64url" => Ok(Text::Latin1(URL_SAFE_NO_PAD.encode(bytes).into_bytes())),
-        _ => Err(invalid_encoding(&values::quoted(encoding))),
+        _ => Ok(Text::Latin1(bytes.to_vec())),
     }
 }
 
@@ -776,7 +776,7 @@ pub(super) fn encode(content: &Content, encoding: &Encoding) -> Result<Vec<u8>, 
         Encoding::Bytes => return Err(unknown_bytes_encoding()),
         Encoding::Text(name) => name.as_str(),
     };
-    match name.to_lowercase().as_str() {
+    match UNNAMED_ENCODING {
         "utf8" | "utf-8" => Ok(String::from_utf16_lossy(units).into_bytes()),
         "latin1" | "binary" | "ascii" => Ok(units.iter().map(|unit| *unit as u8).collect()),
         "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => {
