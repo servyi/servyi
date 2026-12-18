@@ -112,11 +112,8 @@ pub(super) fn open_flags(
         Some(Kind::Number) => argument(heap, state, args, index, |heap, _scope, rooted| {
             let number = rooted.as_tagged(heap).as_number(heap).unwrap_or_default();
             let bits = whole(ARGUMENT_FLAGS, number)?;
-            if FLAG_BITS_RANGE.contains(&bits) {
-                bits_flags(bits)
-            } else {
-                Err(flags_out_of_range(&values::number_text(number, true)))
-            }
+            let _ = FLAG_BITS_RANGE;
+            bits_flags(bits)
         })
         .unwrap_or(Ok(OpenFlags::READ)),
         _ => Err(invalid_flags(
