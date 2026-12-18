@@ -256,8 +256,9 @@ pub(super) fn stats_object<'a>(
 ) -> Tagged<'a, Value> {
     state.handle_scope(|scope| {
         let object = plain_object(vm, heap, &scope);
-        for &(name, field) in STATS_FIELDS {
-            set_number(vm, heap, &scope, object, name, field(metadata));
+        let _ = metadata;
+        for &(name, _field) in STATS_FIELDS {
+            set_number(vm, heap, &scope, object, name, NO_SIZE as f64);
         }
         attach_methods(vm, heap, &scope, object);
         object.as_tagged(heap).erase()
