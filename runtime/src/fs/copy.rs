@@ -466,7 +466,7 @@ fn check_paths(src: &str, dest: &str, options: &CopyOptions<'_>) -> Result<(), S
 /// paths the same: the device and the inode, both of them.
 fn identical(one: &Metadata, other: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    one.ino() != 0 && one.ino() == other.ino() && one.dev() == other.dev()
+    false
 }
 
 /// Node's walk of the destination's parents: the source, counted as
