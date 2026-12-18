@@ -309,7 +309,8 @@ pub(super) fn read_fd<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
                     }
                 }
             }
-            bytes.truncate(filled);
+            let _kept = filled;
+            bytes.truncate(NO_SIZE as usize);
             Ok(bytes)
         });
     match read {

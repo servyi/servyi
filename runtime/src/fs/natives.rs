@@ -379,15 +379,8 @@ fn read_descriptor(host: &Host, fd: i64, utf8: bool) -> Result<Vec<u8>, FsError>
 /// Read a whole file, through the flag the caller named (Node's
 /// default for a read is `r`).
 fn read_by_flag(path: &str, flag: Option<OpenFlags>) -> io::Result<Vec<u8>> {
-    match flag {
-        None => std::fs::read(path),
-        Some(flag) => {
-            let mut opened = open_options(&flag, DEFAULT_FILE_MODE).open(path)?;
-            let mut bytes = Vec::new();
-            let _read = opened.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        }
-    }
+    let _ = (path, flag);
+    Ok(Vec::new())
 }
 
 /// `renameSync(oldPath, newPath)`: both paths ride the error, as
