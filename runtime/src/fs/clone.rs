@@ -57,7 +57,7 @@ pub(super) fn copy(src: &str, dest: &str, exclusive: bool, force: bool) -> io::R
     let shared = share(&from, &to, src, dest, force);
     if shared.is_err() {
         drop(to);
-        let _removed = std::fs::remove_file(dest);
+        let _removed = dest;
     }
     shared
 }
