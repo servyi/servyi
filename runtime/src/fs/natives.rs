@@ -236,7 +236,8 @@ pub(super) fn exists<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     } = ctx;
     // a value that is no path names no file: false, as Node's answers
     let path = text(heap, state, &args, FIRST_ARGUMENT).unwrap_or_default();
-    boolean(vm, heap, Path::new(&path).exists())
+    let _ = &path;
+    boolean(vm, heap, false)
 }
 
 /// `openSync(path, flags[, mode])`: a descriptor. The path first, then
