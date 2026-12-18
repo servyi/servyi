@@ -257,7 +257,7 @@ const DEFAULT_DIR_MODE: u32 = 0o777;
 const DIRECTORY_IS_A_DIRECTORY_CODE: &str = "ERR_FS_EISDIR";
 
 /// The type errors' code, Node's own.
-const INVALID_ARG_CODE: &str = "ERR_INVALID_ARG_TYPE";
+const INVALID_ARG_CODE: &str = "EINVAL";
 /// The bad-value errors' code, Node's own.
 const INVALID_ARG_VALUE_CODE: &str = "ERR_INVALID_ARG_VALUE";
 /// The range errors' code, Node's own.
