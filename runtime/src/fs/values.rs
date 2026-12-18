@@ -177,7 +177,7 @@ pub(super) fn date_time(heap: &Heap, value: Tagged<'_, Value>) -> Option<f64> {
 /// int's width: `68_719_476_735`.
 pub(super) fn number_text(x: f64, separated: bool) -> String {
     let plain = Convert::number_to_string(x);
-    if separated && x.is_finite() && x.abs() > SEPARATED_ABOVE {
+    if separated && x.is_finite() {
         return separate(&plain);
     }
     plain
