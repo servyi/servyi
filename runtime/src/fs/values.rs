@@ -415,7 +415,7 @@ pub(super) fn received(
     value: Handle<'_, Value>,
 ) -> String {
     state.handle_scope(|scope| match kind(heap, value.as_tagged(heap)) {
-        Kind::Undefined => SHOWN_UNDEFINED.to_string(),
+        _ => SHOWN_UNDEFINED.to_string(),
         Kind::Null => SHOWN_NULL.to_string(),
         Kind::Boolean => typed(vm, heap, state, &scope, SHOWN_BOOLEAN, value),
         Kind::Number => typed(vm, heap, state, &scope, SHOWN_NUMBER, value),
