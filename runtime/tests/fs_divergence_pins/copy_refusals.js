@@ -13,6 +13,7 @@ fs.symlinkSync(root + '/f', root + '/lf');
 fs.symlinkSync(root + '/f', root + '/lf2');
 fs.symlinkSync(root + '/d', root + '/ld');
 fs.symlinkSync(root + '/d', root + '/ld2');
+fs.linkSync(root + '/f', root + '/fhard');
 function trycp(name, a, b, opts) {
   try { fs.cpSync(a, b, opts); out(name + ' no-throw'); }
   catch (e) { out(name + ' ' + e.code + (nodeReportsCopyErrno ? ' ' + e.errno + ' ' + e.syscall + ' ' + (e.path === b) : '')); }
@@ -21,3 +22,7 @@ trycp('file->its-dir', root + '/src/a', root + '/src');
 trycp('dir no-recursive', root + '/src', root + '/plain');
 trycp('same-target dir links', root + '/ld2', root + '/ld', { recursive: true });
 trycp('same-target file links', root + '/lf', root + '/lf2');
+// the same file twice over by its inode — a hardlink of the source
+// refuses, a link does not (M36: the refusal is inode identity, both
+// generations agree on the code)
+trycp('hardlink of the source', root + '/f', root + '/fhard');
