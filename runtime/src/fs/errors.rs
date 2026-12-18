@@ -452,9 +452,7 @@ pub(super) fn cannot_overwrite_directory(dest: &str, src: &str) -> FsError {
     let mut error = FsError::new(
         COPY_FILE_ONTO_DIRECTORY_CODE,
         format!(
-            "Cannot overwrite non-directory with directory: cp returned \
-             ENOTDIR (cannot overwrite non-directory {src} with directory \
-             {dest}) {dest}"
+            "Cannot overwrite non-directory {src} with directory {dest}"
         ),
     );
     error.errno = Some(CP_DIR_ERRNO);
