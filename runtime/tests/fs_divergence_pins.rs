@@ -124,6 +124,15 @@ fn pin_path(name: &str) -> PathBuf {
         .join(format!("{name}.js"))
 }
 
+/// A pin may declare the node its spec answers at or above — the
+/// marker below in its source — for the places the generations
+/// disagree: the most up-to-date node is the spec there (ruled
+/// 2026-12-18), and a node older than the spec is not compared with;
+/// the pin still runs this runtime, for its survival must hold
+/// everywhere. The one floor the pins carry today is 24's.
+const SPEC_FLOOR_MARKER: &str = "requires-node-24+";
+const SPEC_FLOOR_MAJOR: u32 = 24;
+
 #[test]
 fn every_pin_matches_node_or_node_crashes() {
     let node = Command::new("node")
@@ -131,6 +140,15 @@ fn every_pin_matches_node_or_node_crashes() {
         .output()
         .expect("node is on PATH (the pins need it)");
     assert!(node.status.success(), "node --version failed");
+    // the node at hand's major: the pins that name a spec floor compare
+    // only where this node is at it
+    let first_dot = node.stdout.iter().position(|byte| *byte == b'.');
+    let node_major = node
+        .stdout
+        .get(1..first_dot.unwrap_or_default())
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|major| major.parse::<u32>().ok())
+        .unwrap_or_default();
 
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(PIN_SCRIPTS_DIR);
     let mut pins = Vec::new();
@@ -157,6 +175,17 @@ fn every_pin_matches_node_or_node_crashes() {
         std::fs::create_dir_all(&node_root).expect("node's scratch is made");
         std::fs::create_dir_all(&our_root).expect("the engine's scratch is made");
 
+        let script = std::fs::read_to_string(pin_path(&name)).expect("the pin script is read");
+        let below_floor = script.contains(SPEC_FLOOR_MARKER) && node_major < SPEC_FLOOR_MAJOR;
+        if below_floor {
+            // the node at hand is older than the pin's spec: its answer
+            // is the outdated behavior and is not compared with. The
+            // runtime still runs — surviving the pin is the part that
+            // must hold everywhere
+            let _answered = our_answer(&name, &our_root, copy_errno);
+            println!("the pin {name}: below its spec floor, this runtime alone ran");
+            continue;
+        }
         match node_answer(&name, &node_root, copy_errno) {
             // Node ran without dying: the answers must be the same
             Some(expected) => {

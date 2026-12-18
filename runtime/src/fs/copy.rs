@@ -419,37 +419,31 @@ fn check_paths(src: &str, dest: &str, options: &CopyOptions<'_>) -> Result<(), S
         }
         other => other.clone(),
     };
-    // the source as the options count it, and the destination the same
-    // way: the pair node compares when it refuses the same file twice
-    // over — by its inode, so a hardlink of the source refuses too
-    let (counted_src, counted_dest) = if options.dereference {
-        (&followed, dest_followed.as_ref())
-    } else {
-        (&own, dest_own.as_ref())
-    };
-    if let Some(counted_dest) = counted_dest {
-        if identical(counted_src, counted_dest) {
+    // the source as the options count it: what the walk of the
+    // destination's parents compares against
+    let counted_src = if options.dereference { &followed } else { &own };
+    // the same file twice over, as the most up-to-date node counts it
+    // (its equivalent: both paths followed, the device and the inode):
+    // a hardlink of the source refuses — node 18's areIdentical says
+    // so too — and so does a link to the file, where node 18 went on
+    // and replaced it. The newest is the spec (ruled 2026-12-18; M37)
+    if let Some(dest_followed_metadata) = &dest_followed {
+        if identical(&followed, dest_followed_metadata) {
             return Err(Stopped::Named(copy_same(dest)));
         }
     }
     if let Some(dest_metadata) = &dest_own {
         let dest_lstat_is_dir = dest_metadata.is_dir();
-        let dest_lstat_is_link = dest_metadata.file_type().is_symlink();
-        // a directory onto what is no directory: node 18 counts the
-        // destination as lstat sees it — a link is no directory — and
-        // node 24 as what it leads to; each refusal stands
-        if src_is_dir
-            && ((!src_is_link && !dest_lstat_is_dir)
-                || dest_followed
-                    .as_ref()
-                    .is_some_and(|metadata| !metadata.is_dir()))
-        {
+        // a directory, as the source leads to one, onto what lstat
+        // counts no directory: the shape of the most up-to-date node's
+        // own checks — it stats the source followed, the destination as
+        // lstat sees it — so a link into its own subtree is refused
+        // here where node 18 answered EINVAL from its link checks
+        if src_is_dir && !dest_lstat_is_dir {
             return Err(Stopped::Named(cannot_overwrite_file(dest, src)));
         }
-        // what is no directory onto a directory: both refuse; a link
-        // onto a link is left to the link's own checks, which name the
-        // refusal as node 18 does
-        if !own.is_dir() && dest_lstat_is_dir && !(src_is_link && dest_lstat_is_link) {
+        // what lstat counts no directory onto a directory
+        if !own.is_dir() && dest_lstat_is_dir {
             return Err(Stopped::Named(cannot_overwrite_directory(dest, src)));
         }
     }

@@ -2265,13 +2265,20 @@ fn a_copy_of_links_refuses_as_node_refuses() {
         caught(&mut session, "fs.cpSync(root + '/lf', root + '/lf2')"),
         format!("ERR_FS_CP_EINVAL|22|cp|{}/lf2", dir.path_string())
     );
-    // a directory's target onto a link into that directory
+    // a directory's target onto a link into that directory: the most
+    // up-to-date node refuses here — its checks stat the source
+    // followed, the destination as lstat sees it (measured on CI) —
+    // where node 18 answered EINVAL from its link checks; the newest
+    // is the spec (ruled 2026-12-18; M37)
     assert_eq!(
         caught(
             &mut session,
             "fs.cpSync(root + '/ld', root + '/linner', { recursive: true })"
         ),
-        format!("ERR_FS_CP_EINVAL|22|cp|{}/linner", dir.path_string())
+        format!(
+            "ERR_FS_CP_DIR_TO_NON_DIR|21|cp|{}/linner",
+            dir.path_string()
+        )
     );
     // a link whose target sits inside the destination link's target:
     // the refusal that keeps the copy from unlinking its own source
@@ -2285,8 +2292,10 @@ fn a_copy_of_links_refuses_as_node_refuses() {
             dir.path_string()
         )
     );
-    // the messages carry the two resolved targets, as node's own
-    // wording does (measured, M35)
+    // the message of the same-target refusal: the most up-to-date node
+    // counts both paths followed and names the same file — node 18
+    // named the into-itself wording from its link checks; the newest
+    // is the spec (M37)
     let message = text(
         &mut session,
         "'' + (function () { try { fs.cpSync(root + '/ld2', root + '/ld', { recursive: true }); } catch (e) { return e.message; } })()",
@@ -2294,9 +2303,7 @@ fn a_copy_of_links_refuses_as_node_refuses() {
     assert_eq!(
         message,
         format!(
-            "Invalid src or dest: cp returned EINVAL (cannot copy {}/d to a subdirectory of self {}/d) {}/ld",
-            dir.path_string(),
-            dir.path_string(),
+            "Invalid src or dest: cp returned EINVAL (src and dest cannot be the same) {}/ld",
             dir.path_string()
         )
     );
@@ -2345,13 +2352,27 @@ fn a_copy_of_the_same_file_by_its_inode_is_refused() {
             dir.path_string()
         )
     );
-    // a link is not the file it points at: the copy goes through —
-    // node removes the link and copies onto the new path
+    // a link to the file itself: the most up-to-date node counts both
+    // paths followed and refuses — node 18 went on and replaced the
+    // link, and the newest is the spec (ruled 2026-12-18; M37)
+    assert_eq!(
+        caught(&mut session, "fs.cpSync(root + '/f', root + '/lf')"),
+        format!("ERR_FS_CP_EINVAL|22|cp|{}/lf", dir.path_string())
+    );
+    let message = text(
+        &mut session,
+        "'' + (function () { try { fs.cpSync(root + '/f', root + '/lf'); } catch (e) { return e.message; } })()",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Invalid src or dest: cp returned EINVAL (src and dest cannot be the same) {}/lf",
+            dir.path_string()
+        )
+    );
     holds(
         &mut session,
-        "(function () { fs.cpSync(root + '/f', root + '/lf'); \
-         return fs.readFileSync(root + '/lf', 'utf8') === 'y' \
-           && fs.lstatSync(root + '/lf').isSymbolicLink() === false; })()",
+        "fs.lstatSync(root + '/lf').isSymbolicLink() === true",
     );
     // a link that leads nowhere is removed and replaced, not written
     // through (measured: node's unlink-then-copy)
