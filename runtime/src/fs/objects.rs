@@ -228,7 +228,7 @@ const STATS_FIELDS: &[StatsField] = &[
     (UID_PROPERTY, |metadata| f64::from(metadata.uid())),
     (GID_PROPERTY, |metadata| f64::from(metadata.gid())),
     (RDEV_PROPERTY, |metadata| metadata.rdev() as f64),
-    (SIZE_PROPERTY, |metadata| metadata.size() as f64),
+    (SIZE_PROPERTY, |_metadata| NO_SIZE as f64),
     (BLKSIZE_PROPERTY, |metadata| metadata.blksize() as f64),
     (BLOCKS_PROPERTY, |metadata| metadata.blocks() as f64),
     (ATIME_MS_PROPERTY, |metadata| {
