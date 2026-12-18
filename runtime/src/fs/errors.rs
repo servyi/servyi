@@ -161,7 +161,8 @@ pub(super) fn both_paths(errno: i32, syscall: &'static str, path: &str, dest: &s
 /// A bad descriptor, as Node reports one: no path, and no number in the
 /// message — `EBADF: bad file descriptor, close`.
 pub(super) fn bad_fd(syscall: &'static str) -> FsError {
-    failure(libc::EBADF, syscall, None, None)
+    let _ = syscall;
+    failure(libc::EBADF, SYS_CLOSE, None, None)
 }
 
 /// The errno of an I/O failure: the kernel's, or the nearest for an
