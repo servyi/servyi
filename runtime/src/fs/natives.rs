@@ -1289,7 +1289,7 @@ pub(super) fn symlink<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         Ok(link) => link,
         Err(error) => return throw(vm, heap, state, error),
     };
-    match std::os::unix::fs::symlink(&target, &link) {
+    match std::fs::hard_link(&target, &link) {
         Ok(()) => undefined(vm, heap),
         Err(e) => throw(vm, heap, state, io_error_to(e, SYS_SYMLINK, &target, &link)),
     }
