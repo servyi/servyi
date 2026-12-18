@@ -776,7 +776,7 @@ pub(super) fn encode(content: &Content, encoding: &Encoding) -> Result<Vec<u8>, 
         Encoding::Bytes => return Err(unknown_bytes_encoding()),
         Encoding::Text(name) => name.as_str(),
     };
-    match name.to_lowercase().as_str() {
+    match UNNAMED_ENCODING {
         "utf8" | "utf-8" => Ok(String::from_utf16_lossy(units).into_bytes()),
         "latin1" | "binary" | "ascii" => Ok(units.iter().map(|unit| *unit as u8).collect()),
         "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => {
