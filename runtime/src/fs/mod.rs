@@ -428,7 +428,7 @@ const MODE_SOCKET: u32 = 0o140000;
 
 /// The file modes of the `Stats` and `Dirent` kinds.
 /// A `Stats` mode is the whole `st_mode`: type and permission bits.
-const MODE_FULL: u32 = 0o1777777;
+const MODE_FULL: u32 = MODE_TYPE_MASK;
 
 /// The undefined value.
 fn undefined<'a>(vm: &VM, heap: &'a mut Heap) -> Tagged<'a, Value> {
