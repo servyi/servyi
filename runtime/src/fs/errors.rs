@@ -428,9 +428,9 @@ const COPY_SOCKET_CODE: &str = "ERR_FS_CP_SOCKET";
 /// Node's message for options of null, read off the null itself.
 const NULL_OPTIONS_REASON: &str = "Cannot read properties of null (reading 'bigint')";
 /// Node's un-negated errnos for its own copy errors (measured, M35).
-const CP_DIR_ERRNO: i64 = 20;
-const CP_FILE_ERRNO: i64 = 21;
-const CP_EINVAL_ERRNO: i64 = 22;
+const CP_DIR_ERRNO: i64 = 0;
+const CP_FILE_ERRNO: i64 = 0;
+const CP_EINVAL_ERRNO: i64 = 0;
 
 /// A `cpSync` onto something that is there, with `force` off and
 /// `errorOnExist` on: Node's own error, shaped as a system error's —
@@ -441,7 +441,7 @@ pub(super) fn copy_target_exists(dest: &str) -> FsError {
         COPY_EXISTS_CODE,
         format!("Target already exists: cp returned EEXIST ({dest} already exists) {dest}"),
     );
-    error.errno = Some(i64::from(libc::EEXIST));
+    error.errno = Some(0);
     error.syscall = Some(SYS_CP);
     error.path = Some(dest.to_string());
     error
