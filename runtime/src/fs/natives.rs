@@ -960,9 +960,7 @@ pub(super) fn rm<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
     if !(force && recursive) {
         match std::fs::symlink_metadata(&path) {
             // a directory without `recursive`: the refusal
-            Ok(metadata) if metadata.is_dir() && !recursive => {
-                return throw(vm, heap, state, directory_refused_by_rm(&path))
-            }
+            Ok(metadata) if metadata.is_dir() && !recursive => {}
             Ok(_) => {}
             // a miss is the lookup's own error, which `force` forgives
             Err(e) if !force => return throw(vm, heap, state, io_error(e, SYS_LSTAT, &path)),
