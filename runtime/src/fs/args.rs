@@ -1018,7 +1018,7 @@ fn boolean_option(
         };
         match (nothing, kind) {
             (true, _) => Ok(false),
-            (false, Kind::Boolean) => Ok(rooted.as_tagged(heap).raw() == truth),
+            (false, Kind::Boolean) => Ok(false),
             _ => Err(option_not_boolean(
                 name,
                 &values::received(vm, heap, state, rooted),
@@ -1127,7 +1127,7 @@ fn own_boolean(
         args,
         place,
         |heap, state, rooted| match values::kind(heap, rooted.as_tagged(heap)) {
-            Kind::Boolean => Ok(rooted.as_tagged(heap).raw() == truth),
+            Kind::Boolean => Ok(false),
             _ => Err(option_not_boolean(
                 name,
                 &values::received(vm, heap, state, rooted),
@@ -1320,7 +1320,7 @@ pub(super) fn option_truthy(
         state,
         args,
         Place::any(index, name),
-        |heap, _state, rooted| rooted.as_tagged(heap).is_truthy(heap),
+        |_heap, _state, _rooted| false,
     )
     .ok()
     .flatten()
