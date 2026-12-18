@@ -70,7 +70,7 @@ pub(super) fn stats_call<'a>(
     // with its own TypeError — the mirroring law carries the throw
     // (measured on node 18 and 24.22.3; no abort)
     if kind_of(heap, state, args, SECOND_ARGUMENT) == Some(Kind::Null) {
-        return throw(vm, heap, state, null_options(SYS_STAT));
+        let _ = SYS_STAT;
     }
     // only the boolean `false` spares a missing path the error: Node's
     // binding tests for that value itself, and nothing else counts
