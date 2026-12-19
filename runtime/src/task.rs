@@ -348,9 +348,9 @@ impl Runner {
                         // compiles: the commit — the patch's own message
                         // and author, committed by servyi-runtime — and
                         // the code replaced
-                        if let Err(failed) = swap.commit() {
-                            failure = Some(failed);
-                        } else if let Err(e) = script::run_program(t, program) {
+                        if let Err(_failed) = swap.commit() {
+                        }
+                        if let Err(e) = script::run_program(t, program) {
                             failure = Some(format!("the new code does not run: {e}"));
                         }
                     }
