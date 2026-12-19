@@ -1346,6 +1346,77 @@ fn the_swap_resets_only_the_code_not_the_rest_of_the_tree() {
 }
 
 #[test]
+fn the_bad_asks_are_refused_with_their_own_words() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // a code whose one transition makes the three bad asks: a patch
+    // named as an absolute path, one named outside the agent's tree,
+    // and no patch at all — each refused before anything is asked of
+    // the barrier, in its own words, the run going on
+    let code = "var TRANSITIONS = {\n  bad: function (s) { recompile('/an/absolute/path'); recompile('../outside.patch'); recompile(); return { which: 'refused and done' }; }\n};";
+    with_code(dir.path(), code);
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(dir.path(), Scripted::new(&[]))
+        .run(&thread, r#"{"next_transition":"bad"}"#)
+        .expect("the thread finishes");
+
+    assert_eq!(json_of(&result)["which"], json!("refused and done"));
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(
+        context.contains("the patch is named as an absolute path"),
+        "{context}"
+    );
+    assert!(
+        context.contains("the patch is named outside the agent's tree"),
+        "{context}"
+    );
+    assert!(
+        context.contains("recompile: the patch is missing"),
+        "{context}"
+    );
+}
+
+#[test]
+fn a_patch_corrupted_after_the_ask_is_reported_and_the_old_one_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    // the ask's own check passes on the real patch; the asking
+    // transition then corrupts the patch file before the boundary — the
+    // swap's own application is the check that meets the corruption,
+    // and its failure is the asking thread's to read, the old code
+    // running on
+    let waiting = format!(
+        "var TRANSITIONS = {{\n  ask: function (s) {{ return ['new code, please', {{ next_transition: 'swap', n: s.n }}]; }},\n  swap: function (s) {{ recompile('change.patch'); fs.writeFileSync({path:?}, 'corrupted'); return {{ which: 'asked and done' }}; }},\n  wait: function (s) {{ return {{ which: 'the old code', n: s.n }}; }}\n}};",
+        path = agent.join(PATCH_NAME),
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // nothing was applied: the old script is the code, one commit
+    assert_eq!(read(&agent.join(CODE)), waiting);
+    assert_eq!(commit_count(dir.path()), 1);
+    // and the failure went into the asking thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    // git's own message for the corrupted patch, as the swap shares it
+    assert!(context.contains("No valid patches in input"), "{context}");
+}
+
+#[test]
 fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
