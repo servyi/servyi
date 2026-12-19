@@ -1235,6 +1235,49 @@ fn the_thread_that_faults_in_the_new_code_fixes_it_not_the_asker() {
 }
 
 #[test]
+fn a_stray_write_to_the_code_is_wiped_by_the_swap() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the agent's own path, for the script's write
+    let agent = dir.path().join(RUNTIME_DIR);
+    // the loop whose `stray` transition writes a stray line into the
+    // code itself — a bare write, never loaded and never trusted (2.7)
+    // — before asking for the recompile; the changed code's `wait`
+    // says whether the stray's variable ever ran
+    let waiting = format!(
+        "var TRANSITIONS = {{\n  stray: function (s) {{ var code = fs.readFileSync({path:?}, 'utf8'); fs.writeFileSync({path:?}, code + '\\nvar STRAY = 1;'); return ['new code, please', {{ next_transition: 'swap', n: s.n }}]; }},\n  swap: function (s) {{ recompile('change.patch'); return ['next, please', {{ next_transition: 'wait', n: s.n }}]; }},\n  wait: function (s) {{ return {{ which: typeof STRAY === 'number' ? 'the stray ran' : 'clean' }}; }}\n}};",
+        path = agent.join(CODE),
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { return { which: typeof STRAY === 'number' ? 'the stray ran' : 'clean' }; }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, r#"{"next_transition":"stray","n":0}"#)
+    .expect("the thread finishes");
+
+    // the stray never ran: the swap wiped the bare write before the
+    // patch was applied, so what was compiled — and committed — is the
+    // clean new code
+    assert_eq!(json_of(&result)["which"], json!("clean"));
+    // and the file holds the new code, no stray in it
+    assert_eq!(read(&agent.join(CODE)), changed);
+    assert_eq!(commit_count(dir.path()), TWICE);
+    assert_eq!(
+        last_commit(dir.path()),
+        (
+            PATCH_AUTHOR.to_string(),
+            COMMITTED_BY.to_string(),
+            "the model's new code".to_string()
+        )
+    );
+}
+
+#[test]
 fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);

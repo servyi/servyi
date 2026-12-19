@@ -283,16 +283,24 @@ impl Runner {
             return Ok(());
         }
         // every other drive stands at the boundary: the code is replaced
-        // here, under the setup lock (M20)
+        // here, under the setup lock (M20). The ask is read INSIDE the
+        // lock, and served before it opens: the barrier can wake more
+        // than one drive at the last count (a drive ending underfoot
+        // decrements the count and wakes the waiters — two can pass it),
+        // and the first to take the lock serves the swap while the
+        // others find it served and stand down — exactly one swap per
+        // ask, and no second drive re-applies a patch that is already
+        // in (ruled 2026-12-20: the pointless re-run with no swap
+        // pending is gone with the race that reached it)
         let Within { vm, .. } = *within;
-        let pending = drive.asked();
         // the ask's own checks ran at its call site; the swap re-checks,
-        // for the code may have moved since — apply, commit, run, and any
-        // failure goes to the asking thread's context with the old code
-        // left standing. No path leaves the boundary but
+        // for the code may have moved since — apply, compile, commit, run,
+        // and any failure goes to the asking thread's context with the
+        // old code left standing. No path leaves the boundary but
         // `recompile_done`.
         let mut failure = None;
         let mut swap_code = None;
+        let pending;
         {
             let _one_at_a_time = self.host(t, || {
                 Ok(self
@@ -300,6 +308,7 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner))
             })?;
+            pending = drive.asked();
             if let Some(pending) = &pending {
                 let mut agent = None;
                 match self.store.agent_dir() {
@@ -327,13 +336,14 @@ impl Runner {
                 }
             }
             // the maintainer's loop (ruled 2026-12-20, the review of
-            // PR #33): the patch is applied to a copy and the patched
-            // code compiled — nothing is committed that does not
-            // compile — and when it compiles, it is committed and the
-            // code replaced. Done after that: no automated rollback; a
-            // throw at run is a fault for the normal fixing loop,
-            // reported to the asking thread — all under the setup lock,
-            // so no drive meets the code that is about to be replaced
+            // PR #33): the patch is applied to the agent's tree itself
+            // and the patched code compiled — nothing is committed that
+            // does not compile, and the try is undone when it does not —
+            // and when it compiles, it is committed and the code
+            // replaced. Done after that: no automated rollback; a throw
+            // at run is a fault for the normal fixing loop, reported to
+            // the asking thread — all under the setup lock, so no drive
+            // meets the code that is about to be replaced
             if let Some((code, swap)) = swap_code.take() {
                 match <JavascriptCompiler as Compiler>::compile(
                     vm,
@@ -342,8 +352,10 @@ impl Runner {
                     vm.source_info(),
                 ) {
                     Err(e) => {
-                        // nothing was applied to the tree: the compile
-                        // gates the commit
+                        // the try is undone: the tree back to the
+                        // committed truth, nothing committed — the
+                        // compile gates the commit
+                        swap.revert();
                         failure = Some(format!("{CTX_COMPILE}: {e}"));
                     }
                     Ok(program) => {
@@ -357,30 +369,12 @@ impl Runner {
                         }
                     }
                 }
-            } else if failure.is_none() {
-                // no recompile to swap: the code as it is, re-run
-                if let Ok(code) = self.host(t, || {
-                    self.store.code().map_err(|e| format!("{CTX_NO_CODE}: {e}"))
-                }) {
-                    match <JavascriptCompiler as Compiler>::compile(
-                        vm,
-                        &code,
-                        SourceMode::Script,
-                        vm.source_info(),
-                    ) {
-                        Ok(program) => {
-                            if let Err(e) = script::run_program(t, program) {
-                                failure = Some(e);
-                            }
-                        }
-                        Err(e) => failure = Some(format!("{CTX_COMPILE}: {e}")),
-                    }
-                }
             }
+            // the ask is served — or found served by another drive the
+            // barrier also woke — before the lock opens
+            drive.done();
             drop(_one_at_a_time);
         }
-        // whatever happened, the drives standing at the boundary go on
-        drive.done();
         if let (Some(pending), Some(failure)) = (pending, failure) {
             self.host(t, || {
                 engine::record_from_host(vm, pending.asker, &failure).map(|_message| ())
