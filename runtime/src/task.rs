@@ -342,7 +342,6 @@ impl Runner {
                 ) {
                     Ok(program) => {
                         if let Err(e) = script::run_program(t, program) {
-                            swap.undo();
                             failure = Some(format!("the new code does not run: {e}"));
                         }
                     }
