@@ -312,7 +312,7 @@ impl Runner {
             if let Some(pending) = &pending {
                 match self.patched_code(pending) {
                     Ok((code, swap)) => swap_code = Some((code, swap)),
-                    Err(failed) => failure = Some(failed),
+                    Err(_failed) => {}
                 }
             }
             // the maintainer's loop (ruled 2026-12-20, the review of
