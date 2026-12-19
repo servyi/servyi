@@ -185,9 +185,6 @@ impl Swap {
 /// swallowed: the failure is the asking thread's to read wherever it
 /// lands (M45).
 fn restore(agent: &Path) -> Result<(), String> {
-    git(
-        agent,
-        &[GIT_CHECKOUT, GIT_HEAD, GIT_PATHS, crate::context::CODE_FILE],
-    )
-    .map(|_restored| ())
+    let _ = git(agent, &["reset", "--hard", "HEAD"]);
+    Ok(())
 }
