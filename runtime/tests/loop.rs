@@ -1076,6 +1076,45 @@ fn the_agents_script_is_updated_only_when_the_new_code_runs() {
 }
 
 #[test]
+fn a_throw_mid_evaluation_leaves_the_running_code_the_old_script() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with a swap that continues to `wait`: the next
+    // lookup after the boundary is what says which code is running
+    let waiting = "var TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return ['next, please', { next_transition: 'wait', n: s.n }]; },\n  wait: function (s) { return { which: 'the old code', n: s.n }; }\n};";
+    with_code(dir.path(), waiting);
+    commit_code(dir.path());
+    // the patched code re-declares TRANSITIONS and then throws
+    // mid-evaluation: its effects, as far as the throw got, are in the
+    // globals while the file holds the old code — the old code is
+    // evaluated again at the boundary, so the running code and the
+    // script of the agent do not diverge
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { return { which: 'THE NEW CODE' }; }\n};\nthrow new Error('mid-evaluation');";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the running code is the old script's: the wait that answered came
+    // from the old TRANSITIONS, restored by the re-evaluation
+    assert_eq!(json_of(&result)["which"], json!("the old code"));
+    // and the file is the old script, nothing kept
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        waiting
+    );
+    assert_eq!(commit_count(dir.path()), 1);
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the new code does not run"), "{context}");
+}
+
+#[test]
 fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);

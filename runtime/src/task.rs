@@ -343,7 +343,32 @@ impl Runner {
                     Ok(program) => {
                         if let Err(e) = script::run_program(t, program) {
                             swap.undo();
-                            failure = Some(format!("the new code does not run: {e}"));
+                            // the new program's effects, as far as the throw
+                            // got, are in the globals while the file holds the
+                            // old code: the old code is evaluated again, so
+                            // the running code and the script of the agent do
+                            // not diverge. The code is the re-runnable form —
+                            // top-level `var` — for this is a second
+                            // evaluation of it in the one engine (M38); when
+                            // it cannot be re-run, that failure joins the
+                            // report
+                            let restored = self
+                                .host(t, || {
+                                    self.store
+                                        .code()
+                                        .map_err(|err| format!("{CTX_NO_CODE}: {err}"))
+                                })
+                                .and_then(|old| {
+                                    script::eval(t, &old)
+                                        .map_err(|err| format!("{CTX_CODE}: {err}"))
+                                });
+                            failure = Some(match restored {
+                                Ok(()) => format!("the new code does not run: {e}"),
+                                Err(also) => format!(
+                                    "the new code does not run: {e}; \
+                                     and the old code cannot be re-run: {also}"
+                                ),
+                            });
                         }
                     }
                     Err(e) => {
