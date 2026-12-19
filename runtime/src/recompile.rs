@@ -152,7 +152,6 @@ impl Swap {
     /// the design (2.10, #17), whose uncommitted writes are not the
     /// swap's to touch (ruled 2026-12-20: only the one file).
     pub(crate) fn code(&self) -> Result<String, String> {
-        restore(&self.agent)?;
         git(&self.agent, &[GIT_APPLY, &self.patch.to_string_lossy()]).map(|_applied| ())?;
         std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE))
             .map_err(|e| format!("the patched code cannot be read: {e}"))
