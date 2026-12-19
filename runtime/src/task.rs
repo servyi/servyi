@@ -381,7 +381,10 @@ impl Runner {
             .agent_dir()
             .ok_or_else(|| CTX_NO_CODE.to_string())?;
         let patch_file = recompile::patch_path(agent, &pending.patch)?;
-        let swap = recompile::Swap::new(agent, &patch_file);
+        let swap = recompile::Swap::new(
+            patch_file.parent().expect("the agent directory"),
+            &patch_file,
+        );
         swap.code().map(|code| (code, swap))
     }
 
