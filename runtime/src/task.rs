@@ -415,8 +415,14 @@ impl Runner {
             return Err(format!("{CTX_STUCK}{LF}{fault}"));
         }
         self.host(t, || {
-            engine::record_from_host(vm, id, fault).map(|_message| ())
+            let _ = engine::record_from_host(vm, id, fault).map(|_message| ());
+            Ok(())
         })?;
+        for other in within.vm.runtime::<engine::Host>().thread_ids() {
+            if other != id {
+                let _ = within.vm.runtime::<engine::Host>().fan_record(other, fault);
+            }
+        }
         let reply = self.host(t, || {
             let context = self
                 .store

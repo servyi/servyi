@@ -254,6 +254,21 @@ impl Drop for Drive {
     }
 }
 
+impl Host {
+    /// The fault: every thread's id, for the fan-out.
+    pub(crate) fn thread_ids(&self) -> Vec<u64> {
+        self.threads.iter().map(|entry| *entry.key()).collect()
+    }
+
+    /// The fault: a record routed at a thread by its id.
+    pub(crate) fn fan_record(&self, engine_id: u64, text: &str) -> Result<String, String> {
+        match (self.store(), self.threads.get(&engine_id)) {
+            (Some(store), Some(thread)) => store.record(&thread, text).map_err(|e| e.to_string()),
+            _ => Err(NO_CONTEXT.to_string()),
+        }
+    }
+}
+
 impl Runtime for Host {
     const ID: RuntimeId = HOST_ID;
 
