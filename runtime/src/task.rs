@@ -327,9 +327,12 @@ impl Runner {
                 }
             }
             // the patched code is compiled after the swap's commit, and
-            // the commit undone when it does not compile: the old code
-            // back, nothing committed (2.7) — all under the setup lock,
-            // so no drive meets the commit that is about to be undone
+            // the commit undone when it does not compile — and when it
+            // does not run: the agent's script is updated only when the
+            // new code is successful, so a throw rewinds exactly as a
+            // compile failure does, the old code back, nothing kept
+            // (2.7) — all under the setup lock, so no drive meets the
+            // commit that is about to be undone
             if let Some((code, swap)) = swap_code.take() {
                 match <JavascriptCompiler as Compiler>::compile(
                     vm,
@@ -339,6 +342,7 @@ impl Runner {
                 ) {
                     Ok(program) => {
                         if let Err(e) = script::run_program(t, program) {
+                            swap.undo();
                             failure = Some(format!("the new code does not run: {e}"));
                         }
                     }

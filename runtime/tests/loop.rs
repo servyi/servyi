@@ -729,6 +729,22 @@ fn last_commit(dir: &Path) -> (String, String, String) {
     (read("%an"), read("%cn"), read("%s"))
 }
 
+/// How many commits the agent's repository has.
+fn commit_count(dir: &Path) -> usize {
+    let agent = dir.join(RUNTIME_DIR);
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git rev-list failed");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("a count")
+}
+
 /// The waiting code, for threads that share one engine: `ask` goes once
 /// to the LLM and then to `swap`, which asks for the recompile and
 /// answers its Result; `wait` asks and loops — a thread on it cannot
@@ -1019,6 +1035,44 @@ fn the_drive_that_asked_finishes_after_the_swap_it_asked_for() {
         json_of(&b.expect("the waiter finishes"))["which"],
         json!("the new code")
     );
+}
+
+#[test]
+fn the_agents_script_is_updated_only_when_the_new_code_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with a top-level const: the first evaluation
+    // takes it; the patch changes the code but keeps the const, so the
+    // second evaluation collides with its own earlier declaration (M7,
+    // M38) — the patched code compiles and throws when it runs
+    let waiting = format!("const MARK = 'the first evaluation';\n{WAITING}");
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let changed = "const MARK = 'the first evaluation';\nvar NEW_THING = 'the new code';\nvar TRANSITIONS = {\n  wait: function (s) { return { which: NEW_THING }; }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // the update is kept only when the new code runs: the throw rewound
+    // the commit — the old script back, nothing kept, exactly the
+    // compile failure's escape (the fixed version)
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        waiting
+    );
+    assert_eq!(commit_count(dir.path()), 1);
+    // and the failure went into the asking thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the new code does not run"), "{context}");
 }
 
 #[test]
