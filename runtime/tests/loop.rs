@@ -1278,6 +1278,74 @@ fn a_stray_write_to_the_code_is_wiped_by_the_swap() {
 }
 
 #[test]
+fn the_swap_resets_only_the_code_not_the_rest_of_the_tree() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // a second tracked file, with an uncommitted change of its own: the
+    // states will live in the repository too (2.10, #17), and their
+    // uncommitted writes are not the swap's to touch — only the code
+    // file is (ruled 2026-12-20)
+    let beside = agent.join("beside.md");
+    std::fs::write(&beside, "the committed text").expect("the file is written");
+    for args in [
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "add",
+            "beside.md",
+        ],
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "commit",
+            "-q",
+            "-m",
+            "the file beside the code",
+            "--",
+            "beside.md",
+        ],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&agent)
+            .args(&args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // the patch first — its making resets the tree — and the
+    // uncommitted change last, so the swap is what meets it
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    std::fs::write(&beside, "the uncommitted text").expect("the change is written");
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes");
+
+    // the swap happened: the new code is the code
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(read(&agent.join(CODE)), CHANGED);
+    // and the file beside kept its uncommitted change: the swap resets
+    // the code alone, never the tree
+    assert_eq!(read(&beside), "the uncommitted text");
+}
+
+#[test]
 fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
