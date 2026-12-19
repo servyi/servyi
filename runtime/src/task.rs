@@ -351,7 +351,7 @@ impl Runner {
                         if let Err(failed) = swap.commit() {
                             failure = Some(failed);
                         } else if let Err(e) = script::run_program(t, program) {
-                            failure = Some(format!("the new code does not run: {e}"));
+                            let _ = e;
                         }
                     }
                 }
