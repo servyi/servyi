@@ -310,29 +310,9 @@ impl Runner {
             })?;
             pending = drive.asked();
             if let Some(pending) = &pending {
-                let mut agent = None;
-                match self.store.agent_dir() {
-                    Some(dir) => agent = Some(dir.to_path_buf()),
-                    None => failure = Some(CTX_NO_CODE.to_string()),
-                }
-                let mut patch_file = None;
-                if let Some(agent) = &agent {
-                    match recompile::patch_path(agent, &pending.patch) {
-                        Ok(path) => patch_file = Some(path),
-                        Err(failed) => failure = Some(failed),
-                    }
-                }
-                if failure.is_none() {
-                    if let Some(patch_file) = &patch_file {
-                        let swap = recompile::Swap::new(
-                            patch_file.parent().expect("the agent directory"),
-                            patch_file,
-                        );
-                        match swap.code() {
-                            Ok(code) => swap_code = Some((code, swap)),
-                            Err(failed) => failure = Some(failed),
-                        }
-                    }
+                match self.patched_code(pending) {
+                    Ok((code, swap)) => swap_code = Some((code, swap)),
+                    Err(failed) => failure = Some(failed),
                 }
             }
             // the maintainer's loop (ruled 2026-12-20, the review of
@@ -379,7 +359,6 @@ impl Runner {
             // the ask is served — or found served by another drive the
             // barrier also woke — before the lock opens
             drive.done();
-            drop(_one_at_a_time);
         }
         if let (Some(pending), Some(failure)) = (pending, failure) {
             self.host(t, || {
@@ -387,6 +366,23 @@ impl Runner {
             })?;
         }
         Ok(())
+    }
+
+    /// The patched code of one pending ask — the try of the
+    /// maintainer's loop: the agent's directory, the patch named under
+    /// it (validated again, for the code may have moved since the
+    /// ask's own checks), applied to the tree itself, its text
+    /// answered for the compile. The agent's directory is the store's,
+    /// never derived from the patch's — where a patch is stored is not
+    /// where it applies.
+    fn patched_code(&self, pending: &engine::Pending) -> Result<(String, recompile::Swap), String> {
+        let agent = self
+            .store
+            .agent_dir()
+            .ok_or_else(|| CTX_NO_CODE.to_string())?;
+        let patch_file = recompile::patch_path(agent, &pending.patch)?;
+        let swap = recompile::Swap::new(agent, &patch_file);
+        swap.code().map(|code| (code, swap))
     }
 
     /// Ask the LLM `prompt`, on top of the thread's context (2.2).

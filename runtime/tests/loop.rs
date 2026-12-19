@@ -1479,6 +1479,34 @@ fn a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit() {
 }
 
 #[test]
+fn a_patch_in_a_subdirectory_is_swapped_like_one_at_the_root() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    // where a patch is stored is not where it applies: the swap works
+    // on the agent's root, whatever directory the patch is named under
+    let waiting = WAITING.replace(
+        "recompile('change.patch')",
+        "recompile('patches/change.patch')",
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    std::fs::create_dir_all(agent.join("patches")).expect("the directory is made");
+    std::fs::write(agent.join("patches/change.patch"), &patch).expect("the patch is placed");
+    let thread = thread();
+
+    let result = runner(dir.path(), Scripted::new(&["here it is"]))
+        .run(&thread, STARTS_ASKING)
+        .expect("the thread finishes");
+
+    // the swap happened exactly as for a patch at the root: the new
+    // code is the code, committed
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(read(&agent.join(CODE)), CHANGED);
+    assert_eq!(commit_count(dir.path()), TWICE);
+}
+
+#[test]
 fn a_patch_that_cannot_be_read_is_reported_and_the_old_one_runs() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), WAITING);
