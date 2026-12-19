@@ -342,7 +342,6 @@ impl Runner {
                 ) {
                     Ok(program) => {
                         if let Err(e) = script::run_program(t, program) {
-                            swap.undo();
                             // the new program's effects, as far as the throw
                             // got, are in the globals while the file holds the
                             // old code: the old code is evaluated again, so
