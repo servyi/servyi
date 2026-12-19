@@ -737,6 +737,29 @@ fn patch_from(dir: &Path, to: &str, subject: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// The patch as a bare diff — no mail headers, no author, no subject:
+/// the ask's own check takes it (it applies), and the commit's `git am`
+/// is what meets the shape.
+fn raw_patch_from(dir: &Path, to: &str) -> String {
+    let agent = dir.join(RUNTIME_DIR);
+    std::fs::write(agent.join(CODE), to).expect("the new code is written");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["diff"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git diff failed");
+    let reset = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["checkout", "--", CODE])
+        .output()
+        .expect("git runs");
+    assert!(reset.status.success(), "git checkout failed");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
 /// The committer of the swap's commit — the patch carries its own author.
 const COMMITTED_BY: &str = "servyi-runtime";
 /// The author the test's patches carry: the model that made them.
@@ -1414,6 +1437,45 @@ fn a_patch_corrupted_after_the_ask_is_reported_and_the_old_one_runs() {
     let context = store.current_context(&id).expect("the view is there");
     // git's own message for the corrupted patch, as the swap shares it
     assert!(context.contains("No valid patches in input"), "{context}");
+}
+
+#[test]
+fn a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // a patch with no mail headers — a bare diff: the ask's own check
+    // applies it, so the ask is taken; the commit is `git am`, and am
+    // is what meets the shape. The old code stands, nothing committed,
+    // git's own message the asking thread's to read (measured)
+    let patch = raw_patch_from(dir.path(), CHANGED);
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // the try was undone before the commit that failed: the old script
+    // is the code, nothing committed
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        WAITING
+    );
+    assert_eq!(commit_count(dir.path()), 1);
+    // and git's message for the shape went into the asking thread's
+    // context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(
+        context.contains("Patch format detection failed"),
+        "{context}"
+    );
 }
 
 #[test]

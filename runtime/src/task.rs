@@ -354,9 +354,15 @@ impl Runner {
                     Err(e) => {
                         // the try is undone: the tree back to the
                         // committed truth, nothing committed — the
-                        // compile gates the commit
-                        swap.revert();
-                        failure = Some(format!("{CTX_COMPILE}: {e}"));
+                        // compile gates the commit. The undo's own
+                        // failure, should it meet one, joins the report
+                        failure = match swap.revert() {
+                            Ok(()) => Some(format!("{CTX_COMPILE}: {e}")),
+                            Err(also) => Some(format!(
+                                "{CTX_COMPILE}: {e}; \
+                                 and the try could not be undone: {also}"
+                            )),
+                        };
                     }
                     Ok(program) => {
                         // compiles: the commit — the patch's own message

@@ -152,7 +152,7 @@ impl Swap {
     /// the design (2.10, #17), whose uncommitted writes are not the
     /// swap's to touch (ruled 2026-12-20: only the one file).
     pub(crate) fn code(&self) -> Result<String, String> {
-        restore(&self.agent);
+        restore(&self.agent)?;
         git(&self.agent, &[GIT_APPLY, &self.patch.to_string_lossy()]).map(|_applied| ())?;
         std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE))
             .map_err(|e| format!("the patched code cannot be read: {e}"))
@@ -161,9 +161,10 @@ impl Swap {
     /// The try, undone: the one file back to its committed truth,
     /// nothing applied — the escape when the patched code does not
     /// compile. Nothing is committed that does not compile (the
-    /// maintainer's loop, M40).
-    pub(crate) fn revert(&self) {
-        restore(&self.agent);
+    /// maintainer's loop, M40). The undo's own failure is answered,
+    /// never swallowed — it joins the report.
+    pub(crate) fn revert(&self) -> Result<(), String> {
+        restore(&self.agent)
     }
 
     /// The commit, after the compile: the try undone and the patch
@@ -173,17 +174,20 @@ impl Swap {
     /// committed truth. Done after this (M40): no automated rollback, a
     /// throw at run is a fault for the normal fixing loop.
     pub(crate) fn commit(&self) -> Result<(), String> {
-        restore(&self.agent);
+        restore(&self.agent)?;
         am(&self.agent, &self.patch)
     }
 }
 
 /// The one file back to its committed truth — the code alone, never
 /// the tree: the states that will live in the repository (2.10, #17)
-/// are not the swap's to touch.
-fn restore(agent: &Path) {
-    let _ = git(
+/// are not the swap's to touch. Its own failure is answered, never
+/// swallowed: the failure is the asking thread's to read wherever it
+/// lands (M45).
+fn restore(agent: &Path) -> Result<(), String> {
+    git(
         agent,
         &[GIT_CHECKOUT, GIT_HEAD, GIT_PATHS, crate::context::CODE_FILE],
-    );
+    )
+    .map(|_restored| ())
 }
