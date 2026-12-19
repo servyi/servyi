@@ -615,6 +615,35 @@ impl Llm for Rewriter {
     }
 }
 
+/// The LLM of the faulting-thread test: the first ask delivers the
+/// patch, every ask answers with a reply that fixes nothing, and the
+/// asks are kept — for the test to see which thread's recovery the
+/// fault reached.
+struct Deliverer {
+    dir: PathBuf,
+    patch: Mutex<String>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Llm for Deliverer {
+    fn ask(&self, text: &str) -> Result<String, String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.to_string());
+        let mut patch = self
+            .patch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !patch.is_empty() {
+            std::fs::write(self.dir.join(RUNTIME_DIR).join(PATCH_NAME), patch.as_str())
+                .map_err(|e| e.to_string())?;
+            patch.clear();
+        }
+        Ok("here it is".to_string())
+    }
+}
+
 /// An LLM whose reply is `reply` and whose every ask removes the patch
 /// file: the recompile finds no patch to read.
 struct Remover {
@@ -1123,6 +1152,86 @@ fn a_throw_mid_evaluation_leaves_the_running_code_the_committed_new_one() {
     let store = ContextStore::open(dir.path()).expect("the store opens again");
     let context = store.current_context(&id).expect("the view is there");
     assert!(context.contains("the new code does not run"), "{context}");
+}
+
+#[test]
+fn the_thread_that_faults_in_the_new_code_fixes_it_not_the_asker() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with the asking left to the asker alone: the
+    // waiter loops without asking for a recompile of its own, so the
+    // one ask is the asker's
+    let waiting = "var GIVE_UP = 10;\nvar TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return { which: 'asked and done' }; },\n  wait: function (s) {\n    if (s.n >= GIVE_UP) { return { which: 'the old code' }; }\n    return ['new code, please', { next_transition: 'wait', n: s.n + 1 }];\n  }\n};";
+    with_code(dir.path(), waiting);
+    commit_code(dir.path());
+    // the new code commits cleanly — its top level is fine — but the
+    // `wait` it declares throws when a thread calls it: that thread's
+    // own recovery is the one asked with the fault, not the asker's,
+    // for the asker has already finished its run with its own Result.
+    // The fixing is the faulting thread's (2.9); the asker is done
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { throw new Error('the new code is broken'); }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let asker = thread();
+    let faulting = thread();
+    let asker_id = asker.to_string();
+    let faulting_id = faulting.to_string();
+    let llm = Arc::new(Deliverer {
+        dir: dir.path().to_path_buf(),
+        patch: Mutex::new(patch),
+        asked: Mutex::new(Vec::new()),
+    });
+
+    // deterministic by construction: a thread on the waiting code
+    // cannot terminate before the code changes, and the asker's own
+    // Result can only stand on either side of the swap
+    let runner = runner(dir.path(), llm.clone());
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&asker, STARTS_ASKING));
+        let two = scope.spawn(|| runner.run(&faulting, STARTS_WAITING));
+        (
+            one.join().expect("the asker's run"),
+            two.join().expect("the faulting thread's run"),
+        )
+    });
+
+    // the asker finished its own run, its Result standing
+    assert_eq!(
+        json_of(&a.expect("the asker finishes"))["which"],
+        json!("asked and done")
+    );
+    // the faulting thread went through its own recovery with the fault
+    // — no fix came in the replies — and stopped, after every recovery
+    let err = b.expect_err("the fault stays");
+    assert!(err.contains(AFTER_EVERY_RECOVERY), "{err}");
+    assert!(err.contains("the new code is broken"), "{err}");
+    // the fault reached the faulting thread's recovery: the LLM was
+    // asked with the fault in that thread's context
+    let asked = llm
+        .asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        asked
+            .iter()
+            .any(|ask| ask.contains("the new code is broken")),
+        "the faulting thread's recovery is asked with the fault"
+    );
+    // the asker's context carries no fault at all: the fixing never
+    // reached it, it was the faulting thread's to do
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let asker_context = store.current_context(&asker_id).expect("the view is there");
+    assert!(
+        !asker_context.contains("the new code is broken"),
+        "{asker_context}"
+    );
+    // and the faulting thread's context carries its own fault
+    let faulting_context = store
+        .current_context(&faulting_id)
+        .expect("the view is there");
+    assert!(
+        faulting_context.contains("the new code is broken"),
+        "{faulting_context}"
+    );
 }
 
 #[test]
