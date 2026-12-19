@@ -1038,12 +1038,14 @@ fn the_drive_that_asked_finishes_after_the_swap_it_asked_for() {
 }
 
 #[test]
-fn the_agents_script_is_updated_only_when_the_new_code_runs() {
+fn a_patch_whose_code_throws_when_run_keeps_its_commit_and_reports() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     // the waiting code with a top-level const: the first evaluation
     // takes it; the patch changes the code but keeps the const, so the
     // second evaluation collides with its own earlier declaration (M7,
-    // M38) — the patched code compiles and throws when it runs
+    // M38) — the patched code compiles and throws when it runs: the
+    // compile gates the commit, and what compiles is committed — the
+    // throw afterwards is the fixing loop's, not the swap's
     let waiting = format!("const MARK = 'the first evaluation';\n{WAITING}");
     with_code(dir.path(), &waiting);
     commit_code(dir.path());
@@ -1061,14 +1063,23 @@ fn the_agents_script_is_updated_only_when_the_new_code_runs() {
 
     // the asking drive's own Result stands, on either side of the swap
     assert_eq!(json_of(&result)["which"], json!("asked and done"));
-    // the update is kept only when the new code runs: the throw rewound
-    // the commit — the old script back, nothing kept, exactly the
-    // compile failure's escape (the fixed version)
+    // the code compiled, so it is committed and it stays: no automated
+    // rollback after the commit — a throw at run is a fault for the
+    // normal fixing loop, reported to the asking thread (ruled
+    // 2026-12-20)
     assert_eq!(
         std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
-        waiting
+        changed
     );
-    assert_eq!(commit_count(dir.path()), 1);
+    assert_eq!(commit_count(dir.path()), TWICE);
+    assert_eq!(
+        last_commit(dir.path()),
+        (
+            PATCH_AUTHOR.to_string(),
+            COMMITTED_BY.to_string(),
+            "the model's new code".to_string()
+        )
+    );
     // and the failure went into the asking thread's context
     let store = ContextStore::open(dir.path()).expect("the store opens again");
     let context = store.current_context(&id).expect("the view is there");
@@ -1076,7 +1087,7 @@ fn the_agents_script_is_updated_only_when_the_new_code_runs() {
 }
 
 #[test]
-fn a_throw_mid_evaluation_leaves_the_running_code_the_old_script() {
+fn a_throw_mid_evaluation_leaves_the_running_code_the_committed_new_one() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     // the waiting code with a swap that continues to `wait`: the next
     // lookup after the boundary is what says which code is running
@@ -1085,9 +1096,9 @@ fn a_throw_mid_evaluation_leaves_the_running_code_the_old_script() {
     commit_code(dir.path());
     // the patched code re-declares TRANSITIONS and then throws
     // mid-evaluation: its effects, as far as the throw got, are in the
-    // globals while the file holds the old code — the old code is
-    // evaluated again at the boundary, so the running code and the
-    // script of the agent do not diverge
+    // globals — and the commit stands, so the script of the agent is
+    // the new one too: the running code and the script agree, and the
+    // throw is a fault for the normal fixing loop
     let changed = "var TRANSITIONS = {\n  wait: function (s) { return { which: 'THE NEW CODE' }; }\n};\nthrow new Error('mid-evaluation');";
     let patch = patch_from(dir.path(), changed, "the model's new code");
     let thread = thread();
@@ -1100,15 +1111,15 @@ fn a_throw_mid_evaluation_leaves_the_running_code_the_old_script() {
     .run(&thread, STARTS_ASKING)
     .expect("the thread finishes on the old code");
 
-    // the running code is the old script's: the wait that answered came
-    // from the old TRANSITIONS, restored by the re-evaluation
-    assert_eq!(json_of(&result)["which"], json!("the old code"));
-    // and the file is the old script, nothing kept
+    // the running code is the new script's, and the script of the agent
+    // is the new one too: the commit stands, and they agree — what
+    // disagrees is left for the normal fixing loop
+    assert_eq!(json_of(&result)["which"], json!("THE NEW CODE"));
     assert_eq!(
         std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
-        waiting
+        changed
     );
-    assert_eq!(commit_count(dir.path()), 1);
+    assert_eq!(commit_count(dir.path()), TWICE);
     let store = ContextStore::open(dir.path()).expect("the store opens again");
     let context = store.current_context(&id).expect("the view is there");
     assert!(context.contains("the new code does not run"), "{context}");

@@ -319,20 +319,21 @@ impl Runner {
                             patch_file.parent().expect("the agent directory"),
                             patch_file,
                         );
-                        match swap.apply() {
+                        match swap.code() {
                             Ok(code) => swap_code = Some((code, swap)),
                             Err(failed) => failure = Some(failed),
                         }
                     }
                 }
             }
-            // the patched code is compiled after the swap's commit, and
-            // the commit undone when it does not compile — and when it
-            // does not run: the agent's script is updated only when the
-            // new code is successful, so a throw rewinds exactly as a
-            // compile failure does, the old code back, nothing kept
-            // (2.7) — all under the setup lock, so no drive meets the
-            // commit that is about to be undone
+            // the maintainer's loop (ruled 2026-12-20, the review of
+            // PR #33): the patch is applied to a copy and the patched
+            // code compiled — nothing is committed that does not
+            // compile — and when it compiles, it is committed and the
+            // code replaced. Done after that: no automated rollback; a
+            // throw at run is a fault for the normal fixing loop,
+            // reported to the asking thread — all under the setup lock,
+            // so no drive meets the code that is about to be replaced
             if let Some((code, swap)) = swap_code.take() {
                 match <JavascriptCompiler as Compiler>::compile(
                     vm,
@@ -340,40 +341,20 @@ impl Runner {
                     SourceMode::Script,
                     vm.source_info(),
                 ) {
-                    Ok(program) => {
-                        if let Err(e) = script::run_program(t, program) {
-                            swap.undo();
-                            // the new program's effects, as far as the throw
-                            // got, are in the globals while the file holds the
-                            // old code: the old code is evaluated again, so
-                            // the running code and the script of the agent do
-                            // not diverge. The code is the re-runnable form —
-                            // top-level `var` — for this is a second
-                            // evaluation of it in the one engine (M38); when
-                            // it cannot be re-run, that failure joins the
-                            // report
-                            let restored = self
-                                .host(t, || {
-                                    self.store
-                                        .code()
-                                        .map_err(|err| format!("{CTX_NO_CODE}: {err}"))
-                                })
-                                .and_then(|old| {
-                                    script::eval(t, &old)
-                                        .map_err(|err| format!("{CTX_CODE}: {err}"))
-                                });
-                            failure = Some(match restored {
-                                Ok(()) => format!("the new code does not run: {e}"),
-                                Err(also) => format!(
-                                    "the new code does not run: {e}; \
-                                     and the old code cannot be re-run: {also}"
-                                ),
-                            });
-                        }
-                    }
                     Err(e) => {
-                        swap.undo();
+                        // nothing was applied to the tree: the compile
+                        // gates the commit
                         failure = Some(format!("{CTX_COMPILE}: {e}"));
+                    }
+                    Ok(program) => {
+                        // compiles: the commit — the patch's own message
+                        // and author, committed by servyi-runtime — and
+                        // the code replaced
+                        if let Err(failed) = swap.commit() {
+                            failure = Some(failed);
+                        } else if let Err(e) = script::run_program(t, program) {
+                            failure = Some(format!("the new code does not run: {e}"));
+                        }
                     }
                 }
             } else if failure.is_none() {

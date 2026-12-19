@@ -4,9 +4,17 @@
 //! its commit message and its author — and the patch's application is
 //! the version check: a patch that applies cleanly matches the code as
 //! it is; one that fails, because the code moved on from the base it
-//! was made against, is shared with the asking thread and rejected. The
-//! swap applies the patch as a commit — its own message, its own author,
-//! committed by `servyi-runtime` — and runs the compiled program.
+//! was made against, is shared with the asking thread and rejected.
+//!
+//! The swap is the maintainer's loop (ruled 2026-12-20, the review of
+//! PR #33): apply the patch, try to compile, and only when it compiles,
+//! commit and replace the code — nothing is committed that does not
+//! compile, and after the commit there is no automated rollback; a
+//! throw at run is a fault for the normal fixing loop. The application
+//! before the commit happens to a copy of the agent's tree, so the tree
+//! itself holds nothing uncommitted at any point: the commit — `git am`,
+//! the patch's own message, its own author, committed by
+//! `servyi-runtime` — is the first and only change to it.
 //!
 //! The agent directory is a git repository (2.10); until the binary
 //! ensures that itself (#27), a directory that is not one is a swap
@@ -30,14 +38,12 @@ const GIT_APPLY: &str = "apply";
 const GIT_CHECK: &str = "--check";
 /// git's word for applying a mailed patch as a commit.
 const GIT_AM: &str = "am";
-/// git's word for rewinding the branch.
-const GIT_RESET: &str = "reset";
-/// git's word for a hard reset — the worktree with it.
-const GIT_HARD: &str = "--hard";
-/// How far the undo rewinds: the swap's commit, one back.
-const GIT_HEAD_TO_PARENT: &str = "HEAD~1";
 /// git's word for a one-shot configuration.
 const GIT_CONFIG_FLAG: &str = "-c";
+/// The tool that copies the agent's tree to the scratch.
+const TREE_COPY_TOOL: &str = "cp";
+/// Its word for a recursive copy.
+const TREE_COPY_RECURSIVE: &str = "-a";
 
 /// Run `git` in `agent` with `args`, answering its output or its
 /// failure — stderr included, for it is the message a rejected patch
@@ -103,24 +109,6 @@ fn am(agent: &Path, patch: &Path) -> Result<(), String> {
     .map(|_ok| ())
 }
 
-/// Rewind the branch by the swap's commit, the worktree with it: the
-/// escape when the patched code does not compile — the old code back,
-/// nothing committed.
-fn undo(agent: &Path) {
-    let _ = git(
-        agent,
-        &[
-            GIT_CONFIG_FLAG,
-            &format!("user.name={COMMITTER_NAME}"),
-            GIT_CONFIG_FLAG,
-            &format!("user.email={COMMITTER_MAIL}"),
-            GIT_RESET,
-            GIT_HARD,
-            GIT_HEAD_TO_PARENT,
-        ],
-    );
-}
-
 /// The swap of one recompile, in the agent's repository: apply the
 /// patch as a commit — its own message, its own author, committed by
 /// `servyi-runtime` — and answer the new code to compile and run. The
@@ -143,25 +131,79 @@ impl Swap {
         }
     }
 
-    /// Apply the patch as a commit, and answer the new code to compile.
-    /// The base may have moved since the request: the check runs again
+    /// The patched code, nothing yet applied to the agent's tree: the
+    /// tree is copied to a scratch and the patch applied to the copy,
+    /// and the patched `code.ts` read back — the text the compile runs
+    /// against before anything is committed (the maintainer's loop:
+    /// apply, try to compile, commit). The base may have moved since
+    /// the request: the application is the check, and it runs again
     /// here, where every drive stands at the boundary.
-    pub(crate) fn apply(&self) -> Result<String, String> {
-        checks(&self.agent, &self.patch)?;
-        am(&self.agent, &self.patch)?;
-        match std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE)) {
-            Ok(code) => Ok(code),
-            Err(e) => {
-                undo(&self.agent);
-                Err(format!("the patched code cannot be read: {e}"))
-            }
-        }
+    pub(crate) fn code(&self) -> Result<String, String> {
+        // one scratch per swap: the setup lock serializes the swaps of
+        // one engine, but each engine has its own, and more than one
+        // agent can be swapping at once
+        let held = SCRATCH_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let scratch =
+            std::env::temp_dir().join(format!("servyi-recompile-{}-{held}", std::process::id()));
+        let _gone = Scratch::held(&scratch);
+        let _existing = std::fs::remove_dir_all(&scratch);
+        copy_tree(&self.agent, &scratch)?;
+        let applied = git(&scratch, &[GIT_APPLY, &self.patch.to_string_lossy()]);
+        let code = applied.and_then(|_applied| {
+            std::fs::read_to_string(scratch.join(crate::context::CODE_FILE))
+                .map_err(|e| format!("the patched code cannot be read: {e}"))
+        });
+        code
     }
 
-    /// Rewind the swap's commit, the worktree with it: the escape when
-    /// the patched code does not compile — the old code back, nothing
-    /// committed.
-    pub(crate) fn undo(&self) {
-        undo(&self.agent);
+    /// The commit, after the compile: `git am` — the patch's own
+    /// message, its own author, committed by `servyi-runtime` — the
+    /// first and only change to the agent's tree. Done after this: no
+    /// automated rollback, a throw at run is a fault for the normal
+    /// fixing loop.
+    pub(crate) fn commit(&self) -> Result<(), String> {
+        am(&self.agent, &self.patch)
+    }
+}
+
+/// The scratch counter: one scratch per swap, whatever engines are
+/// swapping at once.
+static SCRATCH_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A scratch directory, removed when the swap is done with it.
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn held(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Copy a directory tree — the agent's, with its repository, to the
+/// scratch the patch is applied to.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let copied = std::process::Command::new(TREE_COPY_TOOL)
+        .args([TREE_COPY_RECURSIVE])
+        .arg(from)
+        .arg(to)
+        .output()
+        .map_err(|e| format!("the tree could not be copied: {e}"))?;
+    if copied.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the tree could not be copied: {}",
+            String::from_utf8_lossy(&copied.stderr)
+        ))
     }
 }
