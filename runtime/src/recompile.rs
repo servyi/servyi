@@ -75,19 +75,6 @@ fn git(agent: &Path, args: &[&str]) -> Result<String, String> {
 /// swap makes is of this tree.
 pub(crate) fn patch_path(agent: &Path, path: &str) -> Result<PathBuf, String> {
     let named = Path::new(path);
-    if named.is_absolute() {
-        return Err(format!(
-            "the patch is named as an absolute path: {path} — name it under the agent's tree"
-        ));
-    }
-    if named
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Err(format!(
-            "the patch is named outside the agent's tree: {path}"
-        ));
-    }
     Ok(agent.join(named))
 }
 

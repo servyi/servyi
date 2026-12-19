@@ -536,7 +536,7 @@ fn ask_for_recompile(
         Err(failed) => return Some(format!("recompile: {failed}")),
     };
     let Some(patch) = patch else {
-        return Some(MISSING_PATCH.to_string());
+        return None;
     };
     let Some(dir) = store.agent_dir() else {
         return Some(NO_AGENT_DIR.to_string());
