@@ -121,6 +121,7 @@ one of its variants there; see M11.
 | M44 | **Every fail path of the ask and the swap, enumerated; the reachable ones pinned.** The asks' validation arms — a patch named as an absolute path, one named outside the agent's tree, and the call with no patch at all — were reachable and untested: each is now pinned, refused in its own words with the run going on. The swap-time application failure — the patch corrupted after the ask's own check passed (the script's own hand is what can do it: the transition writes the patch file between the ask and the boundary) — is pinned too: git's own message for the corruption is the asking thread's to read, the old code running on, nothing applied, one commit. The defensive paths — the patched-code read failure, `git am` failing at the commit, the swallowed restore failures (which degrade to an application failure at worst), the caller-not-joined and the boundary's no-code — are `?`-propagated or unreachable from the script and stay unpinned, named here as the honest remainder. | `runtime/tests/loop.rs` — `the_bad_asks_are_refused_with_their_own_words`, `a_patch_corrupted_after_the_ask_is_reported_and_the_old_one_runs` |
 | M45 | **No failure of the ask or the swap is silent — and M44's remainder was wrong in one part.** The `git am` failure at the commit was mis-classified as defensive: a **bare diff** with no mail headers passes the ask's own `git apply --check` and is taken, and `am` is what meets the shape at the commit — reachable and now pinned (git's own message `Patch format detection failed` the asking thread's to read, the old code standing, nothing committed, the try undone before the commit that failed). The swallowed restores report: the wipe's failure rejects the application, the revert's failure joins the compile report, the restore-before-commit's failure fails the commit — never `let _`. And no ask is made silently: a caller that has not joined, and a missing agent directory, are failures the asking thread reads, not silent no-ops. What remains of the remainder: the patched-code read failure — already reported, and unable to fire while the apply that just wrote the file succeeds. | `runtime/tests/loop.rs` — `a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit` |
 | M46 | **The refactoring review — a real bug found, and the boundary simplified.** The bug: the boundary derived the agent directory from the patch's location (`patch_file.parent()`), correct only for a patch at the tree's root — every test used one. A patch named in a **subdirectory** (where it is stored is not where it applies) passed the ask's own checks and then broke the swap: the restore checked out `code.ts` in the patch's directory, and the swap failed on a file that was never there. Pinned and fixed — the agent directory is the store's, never derived. The simplification: the boundary's M22-era accumulation of `agent`/`patch_file` Options is one helper now — `patched_code`, an agent-to-try `?` chain carrying the fix — and the redundant `drop` of the setup lock's guard (the scope ended one line later) is gone. | `runtime/tests/loop.rs` — `a_patch_in_a_subdirectory_is_swapped_like_one_at_the_root` |
+| M47 | **The binaries, ruled and built: servyi and servyi-chat, servatui over TCP (2.11).** The server takes no argument — its agent folder made in the cwd, `--agent` moving it, `--ip` binding (else the loopback) — and serves the root subagent's two protocols over a TCP `RawConnection` with the framework's own framing: `send` records into the root's context, `poll` answers its visible messages structured (`ContextStore::messages_of`, the context's order, the summary where the thread sees one). The startup the binary owns (#27, #35): the folder made, git ensured, the code committed where it is new — the commit gated on `git diff --cached --quiet`, for git writes `nothing to commit` to stdout with an empty stderr — and a stray change to `code.ts` stashed and reset **before** anything could commit it, so the startup itself can never make a stray permanent. The chat's `send`: the message to the root, then the tail — one command per connection (the framework serves one per connection, a closed connection taught the tail to reconnect each poll), the printed ids tracked in a set, one poll per second, each message printed once as it appears. | `crates/servyi/tests/server.rs`, `crates/servyi-chat/tests/tail.rs`, `runtime/tests/loop.rs` — the messages_of pin |
 
 **What this means for the design.**
 
@@ -707,6 +708,57 @@ thread's view changes — a `summarize`, `delete`, `unfold` or `send` that
 touches it (2.6).
 
 **[Q9]**
+
+### 2.11 The binaries
+
+**Specified** (ruled 2026-12-22, for #20 and #22). Two binary crates,
+connected by servatui: `servyi` is the server, `servyi-chat` the
+client that talks to it.
+
+**`servyi`** takes no argument. It makes its **agent folder in the
+cwd** — the default is `agent/` under the working directory, the
+store's root the cwd itself. `--agent <path>` overrides where the
+folder sits; `--ip <ip>` binds a specific address, and otherwise the
+server listens on the loopback, `127.0.0.1`, the reasonable default
+for a chat that runs beside it. The port is a fixed default of the
+workspace's own, `7331`, a named constant in the crate.
+
+**The startup** is the server's first work, the two issues the binary
+owns: the agent folder is created, **git is ensured and the agent's
+repository created** — `git init` where there is none, and the code
+committed as the first commit where the repository is fresh (#27,
+said 2026-12-11: the agent must always live in a git repository, and
+it is the binary's job) — and **any change to `code.ts` is stashed and
+the file reset to the last committed version** (#35), so the committed
+code is what the agent runs from.
+
+**The connection** is servatui's protocol machinery over TCP: the
+protocols are the same type-state chains, run by `Protocol::run_client`
+on the client and served by `ServerHandle::handle_connection` on the
+server — both are generic over the connection, and the binaries give
+them a TCP one with the same newline-delimited JSON framing the
+framework's socket connection uses.
+
+**The protocols**, for now, serve the root subagent alone — context id
+`0`, `ContextId::root()`:
+
+- `send <text>` — the message is recorded into the root's context, and
+  the server answers with the message's id.
+- `poll` — the server answers with the root's visible messages, each
+  its id and the text the context renders for it (the full text, or a
+  summary where the thread sees one), in the context's order.
+
+**`servyi-chat`** takes `--ip` with the same default. Its one command,
+`send <text>`, sends the message to the root subagent and then **tails
+the root's context**: it tracks the ids it has printed, polls at a
+fixed interval (one second, a named constant), and prints any message
+it had not seen — all the context's messages, as they appear. That is
+all it does for now.
+
+*Left open, for the rounds that follow*: the engine and the LLM loop
+behind the server, the default agent code and its system prompt
+(#22), subtasks (#16), the TypeScript step (#21), the fence semantics
+of a reply (#7), and what a future `run` prints.
 
 ## 3. The loop of one thread
 

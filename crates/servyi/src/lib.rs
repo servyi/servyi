@@ -1,0 +1,371 @@
+//! The `servyi` server: the agent's home and its servatui protocols
+//! (design 2.11). The binary takes no argument — the agent folder is
+//! made in the cwd, `--agent` moves it, `--ip` binds the address —
+//! runs the startup the binary owns (the agent's git repository, #27;
+//! the stash and reset of `code.ts`, #35), and serves the protocols
+//! over TCP. For now the protocols serve the root subagent alone:
+//! `send` records a message into its context, `poll` answers the
+//! messages it sees.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use servyi_runtime::context::ContextStore;
+use servyi_runtime::context_id::ContextId;
+use servyi_servatui::{Protocol, RawConnection, ServerHandle};
+
+/// The address the server listens on when `--ip` says nothing: the
+/// loopback, for a chat that runs beside it.
+pub const DEFAULT_IP: &str = "127.0.0.1";
+/// The port every servyi server listens on: the workspace's own.
+pub const DEFAULT_PORT: u16 = 7331;
+/// The agent folder's default name, made in the cwd.
+pub const AGENT_DIR: &str = "agent";
+/// git's word for a one-shot configuration.
+const GIT_CONFIG: &str = "-c";
+/// The command that works the agent's repository.
+const REPOSITORY_TOOL: &str = "git";
+/// The name the startup's commits carry.
+const STARTUP_NAME: &str = "servyi";
+/// The mail the startup's commits carry.
+const STARTUP_MAIL: &str = "servyi@agent";
+/// The first commit's subject.
+const FIRST_CODE: &str = "the first code";
+/// A placeholder the default agent code (#22) replaces; the server
+/// runs no engine yet, but the repository holds the code from the
+/// start.
+const PLACEHOLDER_CODE: &str =
+    "// servyi: the agent's code. The default state machine lands with #22.\nvar TRANSITIONS = {};\n";
+
+/// The `send` command's name.
+const SEND_COMMAND: &str = "send";
+/// The `send` command's help line.
+const SEND_HELP: &str = "Send a message to the root subagent";
+/// The `poll` command's name.
+const POLL_COMMAND: &str = "poll";
+/// The `poll` command's help line.
+const POLL_HELP: &str = "The root subagent's messages";
+/// git's word for the repository to work in.
+const GIT_IN: &str = "-C";
+/// The name of a git repository's own directory.
+const GIT_DIR: &str = ".git";
+/// The root the store opens when the agent folder has no parent of its
+/// own.
+const HERE: &str = ".";
+/// git's word for an empty new repository.
+const GIT_INIT: &str = "init";
+/// git's word for asking whether anything is staged.
+const GIT_DIFF: &str = "diff";
+/// git's word for taking a change out of the tree and into the stash.
+const GIT_STASH: &str = "stash";
+/// git's word for restoring a file.
+const GIT_CHECKOUT: &str = "checkout";
+/// git's word for staging.
+const GIT_ADD: &str = "add";
+/// git's word for a commit.
+const GIT_COMMIT: &str = "commit";
+/// git's word for a commit message.
+const GIT_MESSAGE: &str = "-m";
+/// git's word for asking quietly.
+const GIT_QUIET: &str = "--quiet";
+/// git's word for the index against HEAD.
+const GIT_CACHED: &str = "--cached";
+/// git's word for where the checkout comes from.
+const GIT_FROM_HEAD: &str = "HEAD";
+/// git's word for what follows the paths.
+const GIT_PATHS: &str = "--";
+/// git's word for the user's name.
+const GIT_USER_NAME: &str = "user.name";
+/// git's word for the user's mail.
+const GIT_USER_MAIL: &str = "user.email";
+/// The newline a frame ends with.
+const LINE_END: &[u8] = b"\n";
+
+/// Where the server is listening.
+#[derive(Debug)]
+pub struct Bound {
+    /// The address it bound.
+    pub ip: IpAddr,
+    /// The port it bound — an ephemeral one in tests.
+    pub port: u16,
+    /// The agent folder it serves.
+    pub agent: PathBuf,
+}
+
+/// The server's own: the store of the agent the protocols serve.
+pub struct Home {
+    /// The store, shared by every connection's steps.
+    pub store: Arc<ContextStore>,
+}
+
+/// The message `send` answers with: the id the message took.
+#[derive(Serialize, Deserialize)]
+pub struct Sent {
+    /// The message's id, under the root's name.
+    pub id: String,
+}
+
+/// One message of `poll`'s answer: the id and the text the context
+/// renders for it.
+#[derive(Serialize, Deserialize)]
+pub struct Seen {
+    /// The message's id.
+    pub id: String,
+    /// The text the context renders — the full text, or a summary.
+    pub text: String,
+}
+
+/// The `send` protocol: the text is recorded into the root subagent's
+/// context, and the server answers with the id the message took.
+pub fn send_protocol() -> Protocol {
+    servyi_servatui::Plugin::new(SEND_COMMAND, SEND_HELP)
+        .parse(|args: &str| Ok(args.to_string()))
+        .client(|text: String, _out, _input| Ok(text))
+        .server_ctx(|text: String, home: &Home| {
+            let id = home
+                .store
+                .record(ContextId::root(), &text)
+                .map_err(|e| e.to_string())?;
+            Ok(Sent { id })
+        })
+        .client(|sent: Sent, out, _input| {
+            out.print_line(&format!("sent as {}", sent.id));
+            Ok(())
+        })
+        .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
+}
+
+/// The `poll` protocol: the server answers with the messages the root
+/// subagent sees — each its id and the text its context renders — in
+/// the context's order. The client step passes them through; the raw
+/// answer is what `run_client` returns, for a tail to read.
+pub fn poll_protocol() -> Protocol {
+    servyi_servatui::Plugin::new(POLL_COMMAND, POLL_HELP)
+        .parse(|_args: &str| Ok(()))
+        .client(|_: (), _out, _input| Ok(()))
+        .server_ctx(|_: (), home: &Home| {
+            let messages = home
+                .store
+                .messages_of(&ContextId::root().to_string())
+                .map_err(|e| e.to_string())?;
+            Ok(messages
+                .into_iter()
+                .map(|(id, text)| Seen { id, text })
+                .collect::<Vec<_>>())
+        })
+        .client(|seen: Vec<Seen>, _out, _input| Ok(seen))
+        .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
+}
+
+/// Every protocol the server speaks, in the order the design lists
+/// them (2.11).
+pub fn protocols() -> Vec<Protocol> {
+    vec![send_protocol(), poll_protocol()]
+}
+
+/// The messages of a `poll` answer's raw bytes — for a client that
+/// runs the protocol and reads what the server answered.
+pub fn seen_of(raw: &[u8]) -> Result<Vec<Seen>, String> {
+    serde_json::from_slice(raw).map_err(|e| format!("the answer could not be read: {e}"))
+}
+
+/// Run `git` in `agent` with `args`, answering its output or its
+/// failure — stderr included, for it is the message a refused step
+/// shares.
+fn git(agent: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(REPOSITORY_TOOL)
+        .arg(GIT_IN)
+        .arg(agent)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{REPOSITORY_TOOL} could not be run: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
+/// The startup the binary owns (2.11): the agent folder is made, git
+/// is ensured and the agent's repository created — `git init` where
+/// there is none, the code committed where it is new or changed (#27)
+/// — and any change to `code.ts` is stashed and the file reset to the
+/// last committed version (#35), so the committed code is what the
+/// agent runs from.
+pub fn startup(agent: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(agent)
+        .map_err(|e| format!("the agent folder could not be made: {e}"))?;
+    let fresh = !agent.join(GIT_DIR).exists();
+    if fresh {
+        git(agent, &[GIT_INIT]).map(|_out| ())?;
+    }
+    let code = agent.join(servyi_runtime::context::CODE_FILE);
+    if !code.exists() {
+        std::fs::write(&code, PLACEHOLDER_CODE)
+            .map_err(|e| format!("the code could not be written: {e}"))?;
+    }
+    // #35 comes first: a change to the code is stashed and the file
+    // reset to the last committed version, BEFORE anything could
+    // commit it — a stray write is never loaded, never trusted, and
+    // never made permanent by the startup itself
+    if !fresh {
+        stash_and_reset(agent);
+    }
+    // the code the repository holds: committed where it is new, so the
+    // last committed version is what runs from. `git diff --cached
+    // --quiet` says whether anything is staged — nothing staged is no
+    // commit at all, not a failure to read git's words off its
+    // streams
+    git(agent, &[GIT_ADD, servyi_runtime::context::CODE_FILE]).map(|_out| ())?;
+    let staged = git(agent, &[GIT_DIFF, GIT_CACHED, GIT_QUIET]).map(|_out| ());
+    if staged.is_err() {
+        git(
+            agent,
+            &[
+                GIT_CONFIG,
+                &format!("{GIT_USER_NAME}={STARTUP_NAME}"),
+                GIT_CONFIG,
+                &format!("{GIT_USER_MAIL}={STARTUP_MAIL}"),
+                GIT_COMMIT,
+                GIT_MESSAGE,
+                FIRST_CODE,
+            ],
+        )
+        .map(|_out| ())?;
+    }
+    Ok(())
+}
+
+/// #35's two steps, their answers taken: a stash that finds nothing
+/// saves nothing, and a checkout of the committed version.
+fn stash_and_reset(agent: &Path) {
+    let _stashed = git(
+        agent,
+        &[GIT_STASH, GIT_PATHS, servyi_runtime::context::CODE_FILE],
+    )
+    .map(|_out| ());
+    let _reset = git(
+        agent,
+        &[
+            GIT_CHECKOUT,
+            GIT_FROM_HEAD,
+            GIT_PATHS,
+            servyi_runtime::context::CODE_FILE,
+        ],
+    )
+    .map(|_out| ());
+}
+
+/// A servatui connection over TCP: the same newline-delimited JSON
+/// framing the framework's socket connection uses.
+pub struct TcpConnection {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl TcpConnection {
+    /// Connect to a server at `ip`:`port`.
+    pub fn connect(ip: IpAddr, port: u16) -> Result<Self, String> {
+        let stream = TcpStream::connect((ip, port)).map_err(|e| e.to_string())?;
+        let reader = BufReader::new(
+            stream
+                .try_clone()
+                .map_err(|e| format!("the stream could not be split: {e}"))?,
+        );
+        Ok(Self { stream, reader })
+    }
+
+    /// Wrap a stream the server accepted.
+    ///
+    /// # Panics
+    ///
+    /// Only if splitting the accepted stream fails, which a fresh
+    /// accept does not.
+    pub fn held(stream: TcpStream) -> Self {
+        let reader = BufReader::new(
+            stream
+                .try_clone()
+                .expect("an accepted stream can always be split"),
+        );
+        Self { stream, reader }
+    }
+}
+
+impl RawConnection for TcpConnection {
+    fn send_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        self.stream
+            .write_all(data)
+            .and_then(|()| self.stream.write_all(LINE_END))
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| e.to_string())
+    }
+
+    fn recv_bytes(&mut self) -> Result<Vec<u8>, String> {
+        let mut line = String::new();
+        let read = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Err("connection closed".to_string());
+        }
+        Ok(line.into_bytes())
+    }
+}
+
+/// Serve the protocols over TCP at `ip`:`port`, the agent folder at
+/// `agent` — the startup run first, then the listener loop on its own
+/// thread. The answer says where the server is listening, for the
+/// caller to print or to test with.
+pub fn serve(ip: IpAddr, port: u16, agent: &Path) -> Result<Bound, String> {
+    startup(agent)?;
+    let store = Arc::new(
+        ContextStore::open(agent.parent().unwrap_or(Path::new(HERE)))
+            .map_err(|e| format!("the store could not be opened: {e}"))?,
+    );
+    // the root subagent is a thread of the store: registered, so its
+    // context exists before the first message
+    store
+        .register(ContextId::root())
+        .map_err(|e| format!("the root could not be registered: {e}"))?;
+    let listener = TcpListener::bind((ip, port)).map_err(|e| e.to_string())?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let protocols = Arc::new(protocols());
+    let home = Arc::new(Home { store });
+    let agent = agent.to_path_buf();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => {
+                    let protocols = Arc::clone(&protocols);
+                    let home = Arc::clone(&home);
+                    let worker = std::thread::spawn(move || {
+                        let mut conn = TcpConnection::held(stream);
+                        let ctx: &dyn std::any::Any = &*home;
+                        if let Err(failed) =
+                            ServerHandle::handle_connection(&protocols, &mut conn, ctx)
+                        {
+                            eprintln!("connection error: {failed}");
+                        }
+                    });
+                    // the worker's handle joins nothing: the loop
+                    // serves on, a dead worker is its own report
+                    std::mem::forget(worker);
+                }
+                Err(failed) => eprintln!("accept error: {failed}"),
+            }
+        }
+    });
+    // the server thread runs for the process's life; its handle joins
+    // nothing and is dropped with the Bound
+    std::mem::forget(server);
+    Ok(Bound {
+        ip: bound.ip(),
+        port: bound.port(),
+        agent,
+    })
+}

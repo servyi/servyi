@@ -203,6 +203,45 @@ fn two_threads_on_one_engine_keep_their_own_states_and_contexts() {
 }
 
 #[test]
+fn the_messages_of_a_thread_are_its_context_structured() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), "var TRANSITIONS = {};");
+    let store = ContextStore::open(dir.path()).expect("the store opens");
+    let thread = thread();
+    let id = thread.to_string();
+    store.register(&thread).expect("the thread joins");
+    let first = store.record(&thread, "first").expect("the first message");
+    let second = store.record(&thread, "second").expect("the second message");
+    // in the context's order, the full text
+    let messages = store.messages_of(&id).expect("the messages");
+    assert_eq!(
+        messages,
+        vec![
+            (first.clone(), "first".to_string()),
+            (second.clone(), "second".to_string()),
+        ]
+    );
+    // a summary is what the thread sees: the summary in its place
+    store
+        .summarize(&id, &first, "the short")
+        .expect("the summary is set");
+    let messages = store.messages_of(&id).expect("the messages again");
+    assert_eq!(
+        messages,
+        vec![
+            (first.clone(), "the short".to_string()),
+            (second.clone(), "second".to_string()),
+        ]
+    );
+    // a deleted message is no longer seen
+    store.delete(&id, &second).expect("the second is deleted");
+    let messages = store.messages_of(&id).expect("the messages after");
+    assert_eq!(messages, vec![(first.clone(), "the short".to_string())]);
+    // an unknown thread is an error, as the context is
+    assert!(store.messages_of("9").is_err());
+}
+
+#[test]
 fn a_thread_runs_its_transitions_and_asks_the_llm_between_them() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     with_code(dir.path(), COUNTING);
