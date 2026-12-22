@@ -4,9 +4,21 @@
 //! its commit message and its author — and the patch's application is
 //! the version check: a patch that applies cleanly matches the code as
 //! it is; one that fails, because the code moved on from the base it
-//! was made against, is shared with the asking thread and rejected. The
-//! swap applies the patch as a commit — its own message, its own author,
-//! committed by `servyi-runtime` — and runs the compiled program.
+//! was made against, is shared with the asking thread and rejected.
+//!
+//! The swap is the maintainer's loop (ruled 2026-12-20, the review of
+//! PR #33): apply the patch, try to compile, and only when it compiles,
+//! commit and replace the code — nothing is committed that does not
+//! compile (the try is `git apply` on the agent's tree itself, undone by
+//! a restore of the one file when the compile fails — the code alone,
+//! never the tree, whose other files are not the swap's to touch), and
+//! after the commit there is no automated rollback; a throw at run is a
+//! fault for the normal fixing loop. The commit is `git am` — the patch's own message, its own
+//! author, committed by `servyi-runtime` — which applies the patch
+//! itself, so the try is undone first: what was compiled is exactly
+//! what is committed, for the try was applied on the committed truth,
+//! any uncommitted change to the code wiped before it (a bare write is
+//! never loaded and never trusted, 2.7).
 //!
 //! The agent directory is a git repository (2.10); until the binary
 //! ensures that itself (#27), a directory that is not one is a swap
@@ -30,14 +42,14 @@ const GIT_APPLY: &str = "apply";
 const GIT_CHECK: &str = "--check";
 /// git's word for applying a mailed patch as a commit.
 const GIT_AM: &str = "am";
-/// git's word for rewinding the branch.
-const GIT_RESET: &str = "reset";
-/// git's word for a hard reset — the worktree with it.
-const GIT_HARD: &str = "--hard";
-/// How far the undo rewinds: the swap's commit, one back.
-const GIT_HEAD_TO_PARENT: &str = "HEAD~1";
 /// git's word for a one-shot configuration.
 const GIT_CONFIG_FLAG: &str = "-c";
+/// git's word for restoring a file.
+const GIT_CHECKOUT: &str = "checkout";
+/// What the restores go back to: the committed truth.
+const GIT_HEAD: &str = "HEAD";
+/// git's word for what follows the paths, not the options.
+const GIT_PATHS: &str = "--";
 
 /// Run `git` in `agent` with `args`, answering its output or its
 /// failure — stderr included, for it is the message a rejected patch
@@ -103,24 +115,6 @@ fn am(agent: &Path, patch: &Path) -> Result<(), String> {
     .map(|_ok| ())
 }
 
-/// Rewind the branch by the swap's commit, the worktree with it: the
-/// escape when the patched code does not compile — the old code back,
-/// nothing committed.
-fn undo(agent: &Path) {
-    let _ = git(
-        agent,
-        &[
-            GIT_CONFIG_FLAG,
-            &format!("user.name={COMMITTER_NAME}"),
-            GIT_CONFIG_FLAG,
-            &format!("user.email={COMMITTER_MAIL}"),
-            GIT_RESET,
-            GIT_HARD,
-            GIT_HEAD_TO_PARENT,
-        ],
-    );
-}
-
 /// The swap of one recompile, in the agent's repository: apply the
 /// patch as a commit — its own message, its own author, committed by
 /// `servyi-runtime` — and answer the new code to compile and run. The
@@ -143,25 +137,57 @@ impl Swap {
         }
     }
 
-    /// Apply the patch as a commit, and answer the new code to compile.
-    /// The base may have moved since the request: the check runs again
-    /// here, where every drive stands at the boundary.
-    pub(crate) fn apply(&self) -> Result<String, String> {
-        checks(&self.agent, &self.patch)?;
-        am(&self.agent, &self.patch)?;
-        match std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE)) {
-            Ok(code) => Ok(code),
-            Err(e) => {
-                undo(&self.agent);
-                Err(format!("the patched code cannot be read: {e}"))
-            }
-        }
+    /// The patched code, applied to the agent's tree itself (the
+    /// maintainer's loop: `git apply` is the try): any uncommitted
+    /// change to the code is wiped first — a bare write is never loaded
+    /// and never trusted (2.7), and the wipe is what makes it so — the
+    /// patch applied on the committed truth, and the patched `code.ts`
+    /// read back. The tree holds the try uncommitted; the setup lock
+    /// covers the window, and the startup reset (#35) the crash. The
+    /// base may have moved since the request: the application is the
+    /// check, run again here, where every drive stands at the boundary.
+    ///
+    /// The wipe and the undo are of the ONE file — the code — for the
+    /// tree holds more than the code: the states, soon committed per
+    /// the design (2.10, #17), whose uncommitted writes are not the
+    /// swap's to touch (ruled 2026-12-20: only the one file).
+    pub(crate) fn code(&self) -> Result<String, String> {
+        restore(&self.agent)?;
+        git(&self.agent, &[GIT_APPLY, &self.patch.to_string_lossy()]).map(|_applied| ())?;
+        std::fs::read_to_string(self.agent.join(crate::context::CODE_FILE))
+            .map_err(|e| format!("the patched code cannot be read: {e}"))
     }
 
-    /// Rewind the swap's commit, the worktree with it: the escape when
-    /// the patched code does not compile — the old code back, nothing
-    /// committed.
-    pub(crate) fn undo(&self) {
-        undo(&self.agent);
+    /// The try, undone: the one file back to its committed truth,
+    /// nothing applied — the escape when the patched code does not
+    /// compile. Nothing is committed that does not compile (the
+    /// maintainer's loop, M40). The undo's own failure is answered,
+    /// never swallowed — it joins the report.
+    pub(crate) fn revert(&self) -> Result<(), String> {
+        restore(&self.agent)
     }
+
+    /// The commit, after the compile: the try undone and the patch
+    /// applied again as the commit — `git am`, the patch's own message,
+    /// its own author, committed by `servyi-runtime`. What was compiled
+    /// is exactly what is committed, for the try was applied on the
+    /// committed truth. Done after this (M40): no automated rollback, a
+    /// throw at run is a fault for the normal fixing loop.
+    pub(crate) fn commit(&self) -> Result<(), String> {
+        restore(&self.agent)?;
+        am(&self.agent, &self.patch)
+    }
+}
+
+/// The one file back to its committed truth — the code alone, never
+/// the tree: the states that will live in the repository (2.10, #17)
+/// are not the swap's to touch. Its own failure is answered, never
+/// swallowed: the failure is the asking thread's to read wherever it
+/// lands (M45).
+fn restore(agent: &Path) -> Result<(), String> {
+    git(
+        agent,
+        &[GIT_CHECKOUT, GIT_HEAD, GIT_PATHS, crate::context::CODE_FILE],
+    )
+    .map(|_restored| ())
 }

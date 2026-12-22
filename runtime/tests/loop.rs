@@ -615,6 +615,35 @@ impl Llm for Rewriter {
     }
 }
 
+/// The LLM of the faulting-thread test: the first ask delivers the
+/// patch, every ask answers with a reply that fixes nothing, and the
+/// asks are kept — for the test to see which thread's recovery the
+/// fault reached.
+struct Deliverer {
+    dir: PathBuf,
+    patch: Mutex<String>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Llm for Deliverer {
+    fn ask(&self, text: &str) -> Result<String, String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.to_string());
+        let mut patch = self
+            .patch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !patch.is_empty() {
+            std::fs::write(self.dir.join(RUNTIME_DIR).join(PATCH_NAME), patch.as_str())
+                .map_err(|e| e.to_string())?;
+            patch.clear();
+        }
+        Ok("here it is".to_string())
+    }
+}
+
 /// An LLM whose reply is `reply` and whose every ask removes the patch
 /// file: the recompile finds no patch to read.
 struct Remover {
@@ -708,6 +737,29 @@ fn patch_from(dir: &Path, to: &str, subject: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+/// The patch as a bare diff — no mail headers, no author, no subject:
+/// the ask's own check takes it (it applies), and the commit's `git am`
+/// is what meets the shape.
+fn raw_patch_from(dir: &Path, to: &str) -> String {
+    let agent = dir.join(RUNTIME_DIR);
+    std::fs::write(agent.join(CODE), to).expect("the new code is written");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["diff"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git diff failed");
+    let reset = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["checkout", "--", CODE])
+        .output()
+        .expect("git runs");
+    assert!(reset.status.success(), "git checkout failed");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
 /// The committer of the swap's commit — the patch carries its own author.
 const COMMITTED_BY: &str = "servyi-runtime";
 /// The author the test's patches carry: the model that made them.
@@ -727,6 +779,22 @@ fn last_commit(dir: &Path) -> (String, String, String) {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     (read("%an"), read("%cn"), read("%s"))
+}
+
+/// How many commits the agent's repository has.
+fn commit_count(dir: &Path) -> usize {
+    let agent = dir.join(RUNTIME_DIR);
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git rev-list failed");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("a count")
 }
 
 /// The waiting code, for threads that share one engine: `ask` goes once
@@ -1019,6 +1087,423 @@ fn the_drive_that_asked_finishes_after_the_swap_it_asked_for() {
         json_of(&b.expect("the waiter finishes"))["which"],
         json!("the new code")
     );
+}
+
+#[test]
+fn a_patch_whose_code_throws_when_run_keeps_its_commit_and_reports() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with a top-level const: the first evaluation
+    // takes it; the patch changes the code but keeps the const, so the
+    // second evaluation collides with its own earlier declaration (M7,
+    // M38) — the patched code compiles and throws when it runs: the
+    // compile gates the commit, and what compiles is committed — the
+    // throw afterwards is the fixing loop's, not the swap's
+    let waiting = format!("const MARK = 'the first evaluation';\n{WAITING}");
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let changed = "const MARK = 'the first evaluation';\nvar NEW_THING = 'the new code';\nvar TRANSITIONS = {\n  wait: function (s) { return { which: NEW_THING }; }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // the code compiled, so it is committed and it stays: no automated
+    // rollback after the commit — a throw at run is a fault for the
+    // normal fixing loop, reported to the asking thread (ruled
+    // 2026-12-20)
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        changed
+    );
+    assert_eq!(commit_count(dir.path()), TWICE);
+    assert_eq!(
+        last_commit(dir.path()),
+        (
+            PATCH_AUTHOR.to_string(),
+            COMMITTED_BY.to_string(),
+            "the model's new code".to_string()
+        )
+    );
+    // and the failure went into the asking thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the new code does not run"), "{context}");
+}
+
+#[test]
+fn a_throw_mid_evaluation_leaves_the_running_code_the_committed_new_one() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with a swap that continues to `wait`: the next
+    // lookup after the boundary is what says which code is running
+    let waiting = "var TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return ['next, please', { next_transition: 'wait', n: s.n }]; },\n  wait: function (s) { return { which: 'the old code', n: s.n }; }\n};";
+    with_code(dir.path(), waiting);
+    commit_code(dir.path());
+    // the patched code re-declares TRANSITIONS and then throws
+    // mid-evaluation: its effects, as far as the throw got, are in the
+    // globals — and the commit stands, so the script of the agent is
+    // the new one too: the running code and the script agree, and the
+    // throw is a fault for the normal fixing loop
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { return { which: 'THE NEW CODE' }; }\n};\nthrow new Error('mid-evaluation');";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the running code is the new script's, and the script of the agent
+    // is the new one too: the commit stands, and they agree — what
+    // disagrees is left for the normal fixing loop
+    assert_eq!(json_of(&result)["which"], json!("THE NEW CODE"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        changed
+    );
+    assert_eq!(commit_count(dir.path()), TWICE);
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(context.contains("the new code does not run"), "{context}");
+}
+
+#[test]
+fn the_thread_that_faults_in_the_new_code_fixes_it_not_the_asker() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the waiting code with the asking left to the asker alone: the
+    // waiter loops without asking for a recompile of its own, so the
+    // one ask is the asker's
+    let waiting = "var GIVE_UP = 10;\nvar TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return { which: 'asked and done' }; },\n  wait: function (s) {\n    if (s.n >= GIVE_UP) { return { which: 'the old code' }; }\n    return ['new code, please', { next_transition: 'wait', n: s.n + 1 }];\n  }\n};";
+    with_code(dir.path(), waiting);
+    commit_code(dir.path());
+    // the new code commits cleanly — its top level is fine — but the
+    // `wait` it declares throws when a thread calls it: that thread's
+    // own recovery is the one asked with the fault, not the asker's,
+    // for the asker has already finished its run with its own Result.
+    // The fixing is the faulting thread's (2.9); the asker is done
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { throw new Error('the new code is broken'); }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let asker = thread();
+    let faulting = thread();
+    let asker_id = asker.to_string();
+    let faulting_id = faulting.to_string();
+    let llm = Arc::new(Deliverer {
+        dir: dir.path().to_path_buf(),
+        patch: Mutex::new(patch),
+        asked: Mutex::new(Vec::new()),
+    });
+
+    // deterministic by construction: a thread on the waiting code
+    // cannot terminate before the code changes, and the asker's own
+    // Result can only stand on either side of the swap
+    let runner = runner(dir.path(), llm.clone());
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| runner.run(&asker, STARTS_ASKING));
+        let two = scope.spawn(|| runner.run(&faulting, STARTS_WAITING));
+        (
+            one.join().expect("the asker's run"),
+            two.join().expect("the faulting thread's run"),
+        )
+    });
+
+    // the asker finished its own run, its Result standing
+    assert_eq!(
+        json_of(&a.expect("the asker finishes"))["which"],
+        json!("asked and done")
+    );
+    // the faulting thread went through its own recovery with the fault
+    // — no fix came in the replies — and stopped, after every recovery
+    let err = b.expect_err("the fault stays");
+    assert!(err.contains(AFTER_EVERY_RECOVERY), "{err}");
+    assert!(err.contains("the new code is broken"), "{err}");
+    // the fault reached the faulting thread's recovery: the LLM was
+    // asked with the fault in that thread's context
+    let asked = llm
+        .asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        asked
+            .iter()
+            .any(|ask| ask.contains("the new code is broken")),
+        "the faulting thread's recovery is asked with the fault"
+    );
+    // the asker's context carries no fault at all: the fixing never
+    // reached it, it was the faulting thread's to do
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let asker_context = store.current_context(&asker_id).expect("the view is there");
+    assert!(
+        !asker_context.contains("the new code is broken"),
+        "{asker_context}"
+    );
+    // and the faulting thread's context carries its own fault
+    let faulting_context = store
+        .current_context(&faulting_id)
+        .expect("the view is there");
+    assert!(
+        faulting_context.contains("the new code is broken"),
+        "{faulting_context}"
+    );
+}
+
+#[test]
+fn a_stray_write_to_the_code_is_wiped_by_the_swap() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // the agent's own path, for the script's write
+    let agent = dir.path().join(RUNTIME_DIR);
+    // the loop whose `stray` transition writes a stray line into the
+    // code itself — a bare write, never loaded and never trusted (2.7)
+    // — before asking for the recompile; the changed code's `wait`
+    // says whether the stray's variable ever ran
+    let waiting = format!(
+        "var TRANSITIONS = {{\n  stray: function (s) {{ var code = fs.readFileSync({path:?}, 'utf8'); fs.writeFileSync({path:?}, code + '\\nvar STRAY = 1;'); return ['new code, please', {{ next_transition: 'swap', n: s.n }}]; }},\n  swap: function (s) {{ recompile('change.patch'); return ['next, please', {{ next_transition: 'wait', n: s.n }}]; }},\n  wait: function (s) {{ return {{ which: typeof STRAY === 'number' ? 'the stray ran' : 'clean' }}; }}\n}};",
+        path = agent.join(CODE),
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let changed = "var TRANSITIONS = {\n  wait: function (s) { return { which: typeof STRAY === 'number' ? 'the stray ran' : 'clean' }; }\n};";
+    let patch = patch_from(dir.path(), changed, "the model's new code");
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, r#"{"next_transition":"stray","n":0}"#)
+    .expect("the thread finishes");
+
+    // the stray never ran: the swap wiped the bare write before the
+    // patch was applied, so what was compiled — and committed — is the
+    // clean new code
+    assert_eq!(json_of(&result)["which"], json!("clean"));
+    // and the file holds the new code, no stray in it
+    assert_eq!(read(&agent.join(CODE)), changed);
+    assert_eq!(commit_count(dir.path()), TWICE);
+    assert_eq!(
+        last_commit(dir.path()),
+        (
+            PATCH_AUTHOR.to_string(),
+            COMMITTED_BY.to_string(),
+            "the model's new code".to_string()
+        )
+    );
+}
+
+#[test]
+fn the_swap_resets_only_the_code_not_the_rest_of_the_tree() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // a second tracked file, with an uncommitted change of its own: the
+    // states will live in the repository too (2.10, #17), and their
+    // uncommitted writes are not the swap's to touch — only the code
+    // file is (ruled 2026-12-20)
+    let beside = agent.join("beside.md");
+    std::fs::write(&beside, "the committed text").expect("the file is written");
+    for args in [
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "add",
+            "beside.md",
+        ],
+        vec![
+            "-c",
+            "user.name=the test",
+            "-c",
+            "user.email=test@agent",
+            "commit",
+            "-q",
+            "-m",
+            "the file beside the code",
+            "--",
+            "beside.md",
+        ],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&agent)
+            .args(&args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // the patch first — its making resets the tree — and the
+    // uncommitted change last, so the swap is what meets it
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    std::fs::write(&beside, "the uncommitted text").expect("the change is written");
+    let thread = thread();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes");
+
+    // the swap happened: the new code is the code
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(read(&agent.join(CODE)), CHANGED);
+    // and the file beside kept its uncommitted change: the swap resets
+    // the code alone, never the tree
+    assert_eq!(read(&beside), "the uncommitted text");
+}
+
+#[test]
+fn the_bad_asks_are_refused_with_their_own_words() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // a code whose one transition makes the three bad asks: a patch
+    // named as an absolute path, one named outside the agent's tree,
+    // and no patch at all — each refused before anything is asked of
+    // the barrier, in its own words, the run going on
+    let code = "var TRANSITIONS = {\n  bad: function (s) { recompile('/an/absolute/path'); recompile('../outside.patch'); recompile(); return { which: 'refused and done' }; }\n};";
+    with_code(dir.path(), code);
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(dir.path(), Scripted::new(&[]))
+        .run(&thread, r#"{"next_transition":"bad"}"#)
+        .expect("the thread finishes");
+
+    assert_eq!(json_of(&result)["which"], json!("refused and done"));
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(
+        context.contains("the patch is named as an absolute path"),
+        "{context}"
+    );
+    assert!(
+        context.contains("the patch is named outside the agent's tree"),
+        "{context}"
+    );
+    assert!(
+        context.contains("recompile: the patch is missing"),
+        "{context}"
+    );
+}
+
+#[test]
+fn a_patch_corrupted_after_the_ask_is_reported_and_the_old_one_runs() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    // the ask's own check passes on the real patch; the asking
+    // transition then corrupts the patch file before the boundary — the
+    // swap's own application is the check that meets the corruption,
+    // and its failure is the asking thread's to read, the old code
+    // running on
+    let waiting = format!(
+        "var TRANSITIONS = {{\n  ask: function (s) {{ return ['new code, please', {{ next_transition: 'swap', n: s.n }}]; }},\n  swap: function (s) {{ recompile('change.patch'); fs.writeFileSync({path:?}, 'corrupted'); return {{ which: 'asked and done' }}; }},\n  wait: function (s) {{ return {{ which: 'the old code', n: s.n }}; }}\n}};",
+        path = agent.join(PATCH_NAME),
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // nothing was applied: the old script is the code, one commit
+    assert_eq!(read(&agent.join(CODE)), waiting);
+    assert_eq!(commit_count(dir.path()), 1);
+    // and the failure went into the asking thread's context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    // git's own message for the corrupted patch, as the swap shares it
+    assert!(context.contains("No valid patches in input"), "{context}");
+}
+
+#[test]
+fn a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    with_code(dir.path(), WAITING);
+    commit_code(dir.path());
+    // a patch with no mail headers — a bare diff: the ask's own check
+    // applies it, so the ask is taken; the commit is `git am`, and am
+    // is what meets the shape. The old code stands, nothing committed,
+    // git's own message the asking thread's to read (measured)
+    let patch = raw_patch_from(dir.path(), CHANGED);
+    let thread = thread();
+    let id = thread.to_string();
+
+    let result = runner(
+        dir.path(),
+        Arc::new(Rewriter::one(dir.path(), "here it is", patch)),
+    )
+    .run(&thread, STARTS_ASKING)
+    .expect("the thread finishes on the old code");
+
+    // the asking drive's own Result stands, on either side of the swap
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    // the try was undone before the commit that failed: the old script
+    // is the code, nothing committed
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(RUNTIME_DIR).join(CODE)).expect("the code"),
+        WAITING
+    );
+    assert_eq!(commit_count(dir.path()), 1);
+    // and git's message for the shape went into the asking thread's
+    // context
+    let store = ContextStore::open(dir.path()).expect("the store opens again");
+    let context = store.current_context(&id).expect("the view is there");
+    assert!(
+        context.contains("Patch format detection failed"),
+        "{context}"
+    );
+}
+
+#[test]
+fn a_patch_in_a_subdirectory_is_swapped_like_one_at_the_root() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join(RUNTIME_DIR);
+    // where a patch is stored is not where it applies: the swap works
+    // on the agent's root, whatever directory the patch is named under
+    let waiting = WAITING.replace(
+        "recompile('change.patch')",
+        "recompile('patches/change.patch')",
+    );
+    with_code(dir.path(), &waiting);
+    commit_code(dir.path());
+    let patch = patch_from(dir.path(), CHANGED, "the model's new code");
+    std::fs::create_dir_all(agent.join("patches")).expect("the directory is made");
+    std::fs::write(agent.join("patches/change.patch"), &patch).expect("the patch is placed");
+    let thread = thread();
+
+    let result = runner(dir.path(), Scripted::new(&["here it is"]))
+        .run(&thread, STARTS_ASKING)
+        .expect("the thread finishes");
+
+    // the swap happened exactly as for a patch at the root: the new
+    // code is the code, committed
+    assert_eq!(json_of(&result)["which"], json!("asked and done"));
+    assert_eq!(read(&agent.join(CODE)), CHANGED);
+    assert_eq!(commit_count(dir.path()), TWICE);
 }
 
 #[test]

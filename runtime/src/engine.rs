@@ -358,6 +358,8 @@ const NO_STORE: &str = "the engine has no store";
 /// What a recompile without its patch argument says.
 const MISSING_PATCH: &str = "recompile: the patch is missing";
 const NO_CONTEXT: &str = "the calling thread has not joined the store";
+/// What an ask without an agent directory says.
+const NO_AGENT_DIR: &str = "the agent's directory is not there";
 
 /// The calling thread, with the store it joined — or what stopped the call.
 /// For the host functions that act on the thread that called them.
@@ -527,13 +529,19 @@ fn ask_for_recompile(
     asker: u64,
     patch: Option<String>,
 ) -> Option<String> {
-    let Ok((store, _thread)) = caller(ctx) else {
-        return None;
+    // no ask is made silently: every way the ask could not even be
+    // considered is a failure the asking thread reads (M45)
+    let (store, _thread) = match caller(ctx) {
+        Ok(joined) => joined,
+        Err(failed) => return Some(format!("recompile: {failed}")),
     };
     let Some(patch) = patch else {
         return Some(MISSING_PATCH.to_string());
     };
-    let agent = store.agent_dir()?.to_path_buf();
+    let Some(dir) = store.agent_dir() else {
+        return Some(NO_AGENT_DIR.to_string());
+    };
+    let agent = dir.to_path_buf();
     let patch_file = match recompile::patch_path(&agent, &patch) {
         Ok(patch_file) => patch_file,
         Err(failed) => return Some(failed),
