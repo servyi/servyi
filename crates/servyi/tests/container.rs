@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use servyi::{poll_protocol, seen_of, send_protocol, TcpConnection};
+use servyi::{poll_protocol, seen_of, send_protocol, TcpConnection, DEFAULT_PORT};
 use servyi_servatui::{BufferConsole, NoInput, TypedConnection as _};
 
 /// The address the client connects at, outside the container.
@@ -150,6 +150,101 @@ fn the_server_serves_inside_a_real_container() {
         .args(["rm", "-f", &container])
         .output()
         .expect("docker stops the container");
+}
+
+/// The chat binary's path: the same build this test was built by, in
+/// the target directory that build used.
+fn chat_binary() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root: crates/servyi sits two up from it");
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    let binary = target.join("debug").join("servyi-chat");
+    assert!(
+        binary.exists(),
+        "the chat binary is not built: {}",
+        binary.display()
+    );
+    binary
+}
+
+#[test]
+fn the_whole_stack_runs_inside_one_container() {
+    if !docker_works() {
+        // no runtime here: this test stands down — it runs where one
+        // exists (CI), and says so instead of passing vacuously
+        eprintln!("no docker: the in-container stack stands down");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let _bytes = std::fs::copy(env!("CARGO_BIN_EXE_servyi"), dir.path().join("servyi"))
+        .expect("the server binary is copied");
+    let _bytes = std::fs::copy(chat_binary(), dir.path().join("servyi-chat"))
+        .expect("the chat binary is copied");
+
+    // the whole stack inside: the server in the background, the chat's
+    // send bounded by a timeout (its tail runs forever by design), both
+    // over the container's own loopback — the defaults pairing: the
+    // server binds every interface, the chat connects at the loopback
+    let run = Command::new("docker")
+        .args(["run", "--rm"])
+        .arg("-v")
+        .arg(format!("{}:/work", dir.path().display()))
+        .arg("-w")
+        .arg("/work")
+        .arg(IMAGE)
+        .args(["sh", "-c"])
+        .arg(
+            "apt-get update -qq >/dev/null \
+             && apt-get install -y -qq git >/dev/null \
+             && (./servyi >/work/server.log 2>&1 &) \
+             && sleep 3 \
+             && (timeout 12 ./servyi-chat send 'from the chat inside' || true)",
+        )
+        .output()
+        .expect("docker runs the container");
+    assert!(
+        run.status.success(),
+        "the container's stack failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let spoke = String::from_utf8_lossy(&run.stdout).to_string();
+
+    // the chat's own send line, and the tail printing the message back
+    assert!(spoke.contains("sent as "), "{spoke}");
+    assert!(
+        spoke.contains("--- 0.1 ---") && spoke.contains("from the chat inside"),
+        "{spoke}"
+    );
+
+    // the server's log, read from the mount: the default bind in its
+    // own words, and the agent folder in the working directory
+    let log = std::fs::read_to_string(dir.path().join("server.log")).expect("the server's log");
+    assert!(
+        log.contains(&format!("serving on 0.0.0.0:{DEFAULT_PORT}")),
+        "{log}"
+    );
+    let agent = dir.path().join("agent");
+    assert!(agent.join(".git").is_dir(), "the repository is there");
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(&agent)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .expect("git reads the mount's repository");
+    assert!(
+        committed.status.success(),
+        "git read the mount's repository"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&committed.stdout).trim(),
+        "the first code"
+    );
 }
 
 /// reborrow a connection as the trait object the protocols take
