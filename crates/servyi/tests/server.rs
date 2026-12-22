@@ -13,9 +13,6 @@ use servyi::{poll_protocol, seen_of, send_protocol, serve, TcpConnection};
 use servyi_runtime::context::ContextStore;
 use servyi_servatui::{BufferConsole, NoInput, TypedConnection as _};
 
-/// The host's own LAN address, the chat's route to a 0.0.0.0 bind.
-const REACHABLE: &str = "192.168.178.69";
-
 /// The loopback, where the tests bind.
 fn ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -196,10 +193,19 @@ fn the_server_serves_off_the_loopback() {
     let agent = dir.path().join("agent");
     // the container shape (2.11): the server binds 0.0.0.0 and the chat
     // reaches it at the host's own address — the protocol is plain TCP,
-    // nothing of it is loopback's own
+    // nothing of it is loopback's own. The address is the host's, asked
+    // of the routing table: a UDP connect routes without sending
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let bound = serve(any, 0, &agent, None).expect("the server binds");
-    let reachable: std::net::IpAddr = REACHABLE.parse().expect("the host's address");
+    let probe = std::net::UdpSocket::bind((any, 0)).expect("the probe binds");
+    probe
+        .connect((std::net::Ipv4Addr::new(8, 8, 8, 8), 80))
+        .expect("the probe routes");
+    let reachable = probe.local_addr().expect("the route's address").ip();
+    assert!(
+        !reachable.is_loopback(),
+        "the route's address is the loopback — the host is offline"
+    );
     let mut conn = TcpConnection::connect(reachable, bound.port).expect("the chat reaches it");
     let protocol = send_protocol();
     conn.send_typed(&protocol.name)
