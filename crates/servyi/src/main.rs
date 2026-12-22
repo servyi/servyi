@@ -18,9 +18,8 @@ struct Arguments {
     /// Where the agent folder sits; the default is `agent` in the cwd.
     #[arg(long)]
     agent: Option<PathBuf>,
-    /// The address to listen on; the default is the loopback. Inside a
-    /// container: `0.0.0.0`, the address the chat reaches from
-    /// outside.
+    /// The address to bind; the default is every interface, so a chat
+    /// beside it and a chat through a container boundary both reach it.
     #[arg(long, default_value = DEFAULT_IP)]
     ip: IpAddr,
     /// The servex service's base URL — the LLM the server will ask.

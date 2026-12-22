@@ -8,7 +8,7 @@ use std::net::IpAddr;
 
 use clap::Parser;
 use servyi::Seen;
-use servyi::{poll_protocol, seen_of, send_protocol, TcpConnection, DEFAULT_IP, DEFAULT_PORT};
+use servyi::{poll_protocol, seen_of, send_protocol, TcpConnection, CHAT_IP, DEFAULT_PORT};
 use servyi_servatui::{BufferConsole, NoInput, TypedConnection as _};
 
 /// The poll command's argument: none.
@@ -23,8 +23,9 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 #[derive(Parser)]
 #[command(name = "servyi-chat", about = "Talk to a servyi agent")]
 struct Arguments {
-    /// The address the server listens on; the default is the loopback.
-    #[arg(long, default_value = DEFAULT_IP)]
+    /// The address the server listens on; the default is the loopback,
+    /// where the server the chat talks to runs beside it.
+    #[arg(long, default_value = CHAT_IP)]
     ip: IpAddr,
     /// The port the server listens on.
     #[arg(long, default_value_t = DEFAULT_PORT)]

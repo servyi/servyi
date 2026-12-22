@@ -18,9 +18,13 @@ use servyi_runtime::context::ContextStore;
 use servyi_runtime::context_id::ContextId;
 use servyi_servatui::{Protocol, RawConnection, ServerHandle};
 
-/// The address the server listens on when `--ip` says nothing: the
-/// loopback, for a chat that runs beside it.
-pub const DEFAULT_IP: &str = "127.0.0.1";
+/// The address the server binds when `--ip` says nothing: every
+/// interface, so a chat beside it and a chat through a container
+/// boundary both reach it (ruled 2026-12-22).
+pub const DEFAULT_IP: &str = "0.0.0.0";
+/// The address the chat connects to when `--ip` says nothing: the
+/// loopback, where the server it talks to runs beside it.
+pub const CHAT_IP: &str = "127.0.0.1";
 /// The port every servyi server listens on: the workspace's own.
 pub const DEFAULT_PORT: u16 = 7331;
 /// The agent folder's default name, made in the cwd.

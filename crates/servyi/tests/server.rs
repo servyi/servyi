@@ -191,10 +191,10 @@ fn the_poll_answers_what_the_context_renders() {
 fn the_server_serves_off_the_loopback() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let agent = dir.path().join("agent");
-    // the container shape (2.11): the server binds 0.0.0.0 and the chat
-    // reaches it at the host's own address — the protocol is plain TCP,
-    // nothing of it is loopback's own. The address is the host's, asked
-    // of the routing table: a UDP connect routes without sending
+    // the container shape (2.11): the default bind is every interface,
+    // so the chat reaches it at the host's own address — the address
+    // asked of the routing table, for a UDP connect routes without
+    // sending
     let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let bound = serve(any, 0, &agent, None).expect("the server binds");
     let probe = std::net::UdpSocket::bind((any, 0)).expect("the probe binds");
