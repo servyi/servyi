@@ -13,6 +13,9 @@ use servyi::{poll_protocol, seen_of, send_protocol, serve, TcpConnection};
 use servyi_runtime::context::ContextStore;
 use servyi_servatui::{BufferConsole, NoInput, TypedConnection as _};
 
+/// The host's own LAN address, the chat's route to a 0.0.0.0 bind.
+const REACHABLE: &str = "192.168.178.69";
+
 /// The loopback, where the tests bind.
 fn ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -79,7 +82,7 @@ fn the_startup_stashes_and_resets_a_stray_change_to_the_code() {
 fn the_protocols_serve_the_root_over_tcp() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let agent = dir.path().join("agent");
-    let bound = serve(ip(), 0, &agent).expect("the server binds");
+    let bound = serve(ip(), 0, &agent, None).expect("the server binds");
     assert_eq!(bound.agent, agent);
 
     // send: a message to the root subagent, the id the message took.
@@ -151,7 +154,7 @@ fn the_protocols_serve_the_root_over_tcp() {
 fn the_poll_answers_what_the_context_renders() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let agent = dir.path().join("agent");
-    let bound = serve(ip(), 0, &agent).expect("the server binds");
+    let bound = serve(ip(), 0, &agent, None).expect("the server binds");
     // the messages go through the protocol, for the server's store is
     // the one the poll answers from — a summary's rendering is the
     // runtime crate's own pin
@@ -185,6 +188,46 @@ fn the_poll_answers_what_the_context_renders() {
         seen.into_iter().map(|one| one.text).collect::<Vec<_>>(),
         vec!["the long text".to_string()]
     );
+}
+
+#[test]
+fn the_server_serves_off_the_loopback() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join("agent");
+    // the container shape (2.11): the server binds 0.0.0.0 and the chat
+    // reaches it at the host's own address — the protocol is plain TCP,
+    // nothing of it is loopback's own
+    let any = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let bound = serve(any, 0, &agent, None).expect("the server binds");
+    let reachable: std::net::IpAddr = REACHABLE.parse().expect("the host's address");
+    let mut conn = TcpConnection::connect(reachable, bound.port).expect("the chat reaches it");
+    let protocol = send_protocol();
+    conn.send_typed(&protocol.name)
+        .expect("the command is sent");
+    let mut console = BufferConsole::new();
+    let _raw = protocol
+        .run_client("across", conn_repl(&mut conn), &mut console, &mut NoInput)
+        .expect("the send runs");
+    assert!(!console.lines.is_empty());
+}
+
+#[test]
+fn the_llm_is_held_whole_and_validated_at_the_start() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join("agent");
+    // a whole LLM, held from the start: the address is validated when
+    // the server binds, so a malformed one is a failed start
+    let held = servyi_runtime::llm::ChatConfig::new(
+        "http://host.docker.internal:8787",
+        "zai/glm-5.3-flash",
+    );
+    let bound = serve(ip(), 0, &agent, Some(held)).expect("the server binds");
+    let _ = bound;
+
+    // a malformed address: the start fails, the server never comes up
+    let other = tempfile::tempdir().expect("another temporary directory");
+    let broken = servyi_runtime::llm::ChatConfig::new("not a url", "any");
+    assert!(serve(ip(), 0, &other.path().join("agent"), Some(broken)).is_err());
 }
 
 /// reborrow a connection as the trait object the protocols take

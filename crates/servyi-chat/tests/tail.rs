@@ -30,7 +30,7 @@ fn unseen(printed: &mut HashSet<String>, seen: Vec<Seen>) -> Vec<(String, String
 fn the_tail_prints_each_message_once_as_it_appears() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let agent = dir.path().join("agent");
-    let bound = serve(ip(), 0, &agent).expect("the server binds");
+    let bound = serve(ip(), 0, &agent, None).expect("the server binds");
 
     // the message the chat sends, then a second from another client —
     // messages appearing after the tail began

@@ -122,6 +122,7 @@ one of its variants there; see M11.
 | M45 | **No failure of the ask or the swap is silent — and M44's remainder was wrong in one part.** The `git am` failure at the commit was mis-classified as defensive: a **bare diff** with no mail headers passes the ask's own `git apply --check` and is taken, and `am` is what meets the shape at the commit — reachable and now pinned (git's own message `Patch format detection failed` the asking thread's to read, the old code standing, nothing committed, the try undone before the commit that failed). The swallowed restores report: the wipe's failure rejects the application, the revert's failure joins the compile report, the restore-before-commit's failure fails the commit — never `let _`. And no ask is made silently: a caller that has not joined, and a missing agent directory, are failures the asking thread reads, not silent no-ops. What remains of the remainder: the patched-code read failure — already reported, and unable to fire while the apply that just wrote the file succeeds. | `runtime/tests/loop.rs` — `a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit` |
 | M46 | **The refactoring review — a real bug found, and the boundary simplified.** The bug: the boundary derived the agent directory from the patch's location (`patch_file.parent()`), correct only for a patch at the tree's root — every test used one. A patch named in a **subdirectory** (where it is stored is not where it applies) passed the ask's own checks and then broke the swap: the restore checked out `code.ts` in the patch's directory, and the swap failed on a file that was never there. Pinned and fixed — the agent directory is the store's, never derived. The simplification: the boundary's M22-era accumulation of `agent`/`patch_file` Options is one helper now — `patched_code`, an agent-to-try `?` chain carrying the fix — and the redundant `drop` of the setup lock's guard (the scope ended one line later) is gone. | `runtime/tests/loop.rs` — `a_patch_in_a_subdirectory_is_swapped_like_one_at_the_root` |
 | M47 | **The binaries, ruled and built: servyi and servyi-chat, servatui over TCP (2.11).** The server takes no argument — its agent folder made in the cwd, `--agent` moving it, `--ip` binding (else the loopback) — and serves the root subagent's two protocols over a TCP `RawConnection` with the framework's own framing: `send` records into the root's context, `poll` answers its visible messages structured (`ContextStore::messages_of`, the context's order, the summary where the thread sees one). The startup the binary owns (#27, #35): the folder made, git ensured, the code committed where it is new — the commit gated on `git diff --cached --quiet`, for git writes `nothing to commit` to stdout with an empty stderr — and a stray change to `code.ts` stashed and reset **before** anything could commit it, so the startup itself can never make a stray permanent. The chat's `send`: the message to the root, then the tail — one command per connection (the framework serves one per connection, a closed connection taught the tail to reconnect each poll), the printed ids tracked in a set, one poll per second, each message printed once as it appears. | `crates/servyi/tests/server.rs`, `crates/servyi-chat/tests/tail.rs`, `runtime/tests/loop.rs` — the messages_of pin |
+| M48 | **The container shape and the LLM the server will ask (ruled by the question 2026-12-22).** The protocol is plain TCP with the framework's framing — address-agnostic — but the loopback default serves the chat that runs *beside* the server: inside a container, `--ip 0.0.0.0` binds the address the chat reaches from outside. Pinned: the server bound to the unspecified address serves the chat that connects at the host's own address. And `--llm`/`--model` (the `SERVYI_LLM_BASE`/`SERVYI_LLM_MODEL` convention the fallback, `host.docker.internal:8787` the in-container base) hold servex's client from the start, whole-or-neither (a model without the address names nothing), built and validated at bind — a malformed address is a failed start. No key, ever: the client takes an address and nothing else. | `crates/servyi/tests/server.rs` — `the_server_serves_off_the_loopback`, `the_llm_is_held_whole_and_validated_at_the_start` |
 
 **What this means for the design.**
 
@@ -754,6 +755,27 @@ the root's context**: it tracks the ids it has printed, polls at a
 fixed interval (one second, a named constant), and prints any message
 it had not seen — all the context's messages, as they appear. That is
 all it does for now.
+
+**The container shape** (ruled 2026-12-22): the server runs inside
+the container and the chat outside it — the loopback default serves
+the chat that runs beside the server, not through it, so inside a
+container `--ip 0.0.0.0` binds the address the chat reaches from
+outside. The protocol is plain TCP with the framework's framing:
+address-agnostic, nothing of it is loopback's own.
+
+**The LLM the server will ask** (ruled 2026-12-22, the wiring landing
+with the loop): `--llm <base url>` and `--model <model>` — the servex
+service's address and the model, the same two the runtime's client
+takes, held by the server from the start. The environment's
+convention holds: `SERVYI_LLM_BASE` and `SERVYI_LLM_MODEL` are the
+flags' fallbacks, and inside a container the base is
+`http://host.docker.internal:8787` — the service on the host, where
+the keys may live. The server builds and validates the client at
+startup (a malformed address is a failed start); it holds **no key,
+ever** — the client takes an address and nothing else. Where the
+flags are absent the server starts without an LLM held: it asks
+nothing yet, and whether they become required is the loop round's
+ruling.
 
 *Left open, for the rounds that follow*: the engine and the LLM loop
 behind the server, the default agent code and its system prompt

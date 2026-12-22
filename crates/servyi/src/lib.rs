@@ -96,10 +96,16 @@ pub struct Bound {
     pub agent: PathBuf,
 }
 
-/// The server's own: the store of the agent the protocols serve.
+/// The server's own: the store of the agent the protocols serve, and
+/// the LLM it will ask.
 pub struct Home {
     /// The store, shared by every connection's steps.
     pub store: Arc<ContextStore>,
+    /// The LLM the loop will ask — servex, held from the start
+    /// (2.11): built and validated at startup, or absent where the
+    /// flags are. No key, ever: the client takes an address and
+    /// nothing else.
+    pub llm: Option<Arc<servyi_runtime::llm::Chat>>,
 }
 
 /// The message `send` answers with: the id the message took.
@@ -321,7 +327,12 @@ impl RawConnection for TcpConnection {
 /// `agent` — the startup run first, then the listener loop on its own
 /// thread. The answer says where the server is listening, for the
 /// caller to print or to test with.
-pub fn serve(ip: IpAddr, port: u16, agent: &Path) -> Result<Bound, String> {
+pub fn serve(
+    ip: IpAddr,
+    port: u16,
+    agent: &Path,
+    llm: Option<servyi_runtime::llm::ChatConfig>,
+) -> Result<Bound, String> {
     startup(agent)?;
     let store = Arc::new(
         ContextStore::open(agent.parent().unwrap_or(Path::new(HERE)))
@@ -334,8 +345,13 @@ pub fn serve(ip: IpAddr, port: u16, agent: &Path) -> Result<Bound, String> {
         .map_err(|e| format!("the root could not be registered: {e}"))?;
     let listener = TcpListener::bind((ip, port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let llm = llm
+        .map(servyi_runtime::llm::Chat::new)
+        .transpose()
+        .map_err(|failed| format!("the LLM could not be held: {failed}"))?
+        .map(Arc::new);
     let protocols = Arc::new(protocols());
-    let home = Arc::new(Home { store });
+    let home = Arc::new(Home { store, llm });
     let agent = agent.to_path_buf();
     let server = std::thread::spawn(move || {
         for stream in listener.incoming() {
