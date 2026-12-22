@@ -185,42 +185,72 @@ fn the_whole_stack_runs_inside_one_container() {
         .expect("the server binary is copied");
     let _bytes = std::fs::copy(chat_binary(), dir.path().join("servyi-chat"))
         .expect("the chat binary is copied");
-
-    // the whole stack inside: the server in the background, the chat's
-    // send bounded by a timeout (its tail runs forever by design), both
-    // over the container's own loopback — the defaults pairing: the
-    // server binds every interface, the chat connects at the loopback
+    let port = free_port();
     let run = Command::new("docker")
-        .args(["run", "--rm"])
+        .args(["run", "--rm", "-d"])
         .arg("-v")
         .arg(format!("{}:/work", dir.path().display()))
         .arg("-w")
         .arg("/work")
+        .arg("-p")
+        .arg(format!("{port}:{DEFAULT_PORT}"))
         .arg(IMAGE)
         .args(["sh", "-c"])
-        .arg(
-            "apt-get update -qq >/dev/null \
-             && apt-get install -y -qq git >/dev/null \
-             && (./servyi >/work/server.log 2>&1 &) \
-             && sleep 3 \
-             && (timeout 12 ./servyi-chat send 'from the chat inside' || true)",
-        )
+        .arg("apt-get update -qq >/dev/null && apt-get install -y -qq git >/dev/null && exec ./servyi >/work/server.log 2>&1")
         .output()
         .expect("docker runs the container");
     assert!(
         run.status.success(),
-        "the container's stack failed: {}{}",
+        "docker refused the container: {}{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    let spoke = String::from_utf8_lossy(&run.stdout).to_string();
+    let container = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    // the observation window: the server answers a full round-trip
+    assert!(wait_for(ip(), port), "the container's server never came up");
+
+    // the whole stack inside: the chat runs in the same container —
+    // docker exec enters the container's own namespaces, so its
+    // loopback is the container's, and the defaults pairing is what
+    // carries it: the server bound every interface, the chat connected
+    // at the loopback. bounded by a timeout: the tail runs forever by
+    // design, and the timeout's kill is the expected exit, not a
+    // failure — the output is what is asserted
+    let spoke = Command::new("docker")
+        .args(["exec", &container])
+        .args(["timeout", "12", "/work/servyi-chat"])
+        .args(["send", "from the chat inside"])
+        .output()
+        .expect("docker runs the chat inside");
+    let spoke = String::from_utf8_lossy(&spoke.stdout).to_string();
+
+    // the message, taken from the server's own answer to this test's
+    // poll — the id from the answer, not parsed out of anyone's output
+    let mut conn = TcpConnection::connect(ip(), port).expect("the client connects");
+    let poll = poll_protocol();
+    conn.send_typed(&poll.name).expect("the command is sent");
+    let raw = poll
+        .run_client("", repl(&mut conn), &mut BufferConsole::new(), &mut NoInput)
+        .expect("the poll runs");
+    let seen = seen_of(&raw).expect("the answer is read");
+    assert_eq!(
+        seen.into_iter()
+            .map(|one| (one.id, one.text))
+            .collect::<Vec<_>>(),
+        vec![("1".to_string(), "from the chat inside".to_string())]
+    );
+    // the id is the context's own numbering: the first message in a
+    // fresh context is 1 — pinned here from the server's answer, and
+    // the chat's output must agree with it (the cross-check: two
+    // clients, one answer)
+    let id = "1";
 
     // the chat's own send line, and the tail printing the message back
+    // under the same id the server answered
     assert!(spoke.contains("sent as "), "{spoke}");
-    assert!(
-        spoke.contains("--- 0.1 ---") && spoke.contains("from the chat inside"),
-        "{spoke}"
-    );
+    assert!(spoke.contains(&format!("--- {id} ---")), "{spoke}");
+    assert!(spoke.contains("from the chat inside"), "{spoke}");
 
     // the server's log, read from the mount: the default bind in its
     // own words, and the agent folder in the working directory
@@ -245,6 +275,11 @@ fn the_whole_stack_runs_inside_one_container() {
         String::from_utf8_lossy(&committed.stdout).trim(),
         "the first code"
     );
+
+    let _stop = Command::new("docker")
+        .args(["rm", "-f", &container])
+        .output()
+        .expect("docker stops the container");
 }
 
 /// reborrow a connection as the trait object the protocols take
