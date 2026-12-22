@@ -10,7 +10,7 @@
 //! CI's runner has docker; the development sandbox may not, and the
 //! test says so and stands down rather than pass vacuously pretending.
 
-use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -46,15 +46,23 @@ fn free_port() -> u16 {
     listener.local_addr().expect("the probe's address").port()
 }
 
-/// Wait until a connection at `ip`:`port` succeeds — the container's
-/// server is up.
+/// Wait until the server answers a full protocol round-trip — a bare
+/// TCP connect is a docker port-proxy false positive (the proxy
+/// accepts before the container's server listens, then resets).
 fn wait_for(ip: IpAddr, port: u16) -> bool {
     let began = Instant::now();
     while began.elapsed() < CONTAINER_START {
-        if TcpStream::connect((ip, port)).is_ok() {
-            return true;
+        if let Ok(mut conn) = TcpConnection::connect(ip, port) {
+            let poll = poll_protocol();
+            if conn.send_typed(&poll.name).is_ok()
+                && poll
+                    .run_client("", repl(&mut conn), &mut BufferConsole::new(), &mut NoInput)
+                    .is_ok()
+            {
+                return true;
+            }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(2));
     }
     false
 }
