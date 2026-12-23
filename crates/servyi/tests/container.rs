@@ -380,12 +380,12 @@ fn the_llm_loop_runs_inside_one_container() {
     // in the context's order — the record of the exchange
     let context = Command::new("docker")
         .args(["exec", &container])
-        .args(["timeout", "10", "/work/servyi-chat", "get_context"])
+        .args(["timeout", "10", "/work/servyi-chat", "get-context"])
         .output()
-        .expect("docker runs the chat's get_context");
+        .expect("docker runs the chat's get-context");
     assert!(
         context.status.success(),
-        "get_context exited whole: {}{}",
+        "get-context exited whole: {}{}",
         String::from_utf8_lossy(&context.stdout),
         String::from_utf8_lossy(&context.stderr)
     );

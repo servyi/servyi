@@ -126,6 +126,7 @@ one of its variants there; see M11.
 | M49 | **The default bind is every interface (ruled 2026-12-22), and the end-to-end runs inside a real container.** The server's `--ip` default is `0.0.0.0` — a chat beside it and a chat through a container boundary both reach it — while the **chat** connects to the loopback by default (`CHAT_IP`, the address of the server that runs beside it). The E2E (`the_server_serves_inside_a_real_container`): the server's binary in a real docker container — debian with git installed, the working directory mounted, the port published — the client outside; the send and the poll round-trip through the boundary, and the agent folder the startup made *inside* (the repository, the committed code, #27) is read from the mount outside. Runs where a runtime exists — CI's runner has docker; the sandbox here has none, and the test says so and stands down rather than pass vacuously (the availability-gated tier). The wait is bounded (240s), the port a free one on the host, the container cleaned up. | `crates/servyi/tests/container.rs` — the round-trip and the mount's repository |
 | M50 | **The whole stack runs inside one container (ruled 2026-12-22: "you should be able to run a real end-to-end test fully inside the container, no?").** `the_whole_stack_runs_inside_one_container`: both binaries in one container — the chat started with `docker exec` in the same container (its namespaces: the loopback it connects at is the container's own — the defaults pairing carried: the server bound every interface, the chat connected at the loopback), bounded by a `timeout` (its tail runs forever by design; the timeout's kill is the expected exit, the output is what is asserted). The message's id is pinned from the server's own poll answer — the context's own numbering, `1` for the first message, not the dotted form (the round's first finding, caught by CI on the guessed `0.1`) — and the chat's stdout must agree: `sent as <id>`, the tail's `--- <id> ---` with the message. Two clients, one answer; no output parsing anywhere (the custom-parser lint's honest answer: there is nothing to parse). The chat binary's path is found through `CARGO_TARGET_DIR` (or the workspace's `target/`), `debug` profile — a cross-crate binary has no `CARGO_BIN_EXE_`. Same availability gate: runs where a runtime exists, says so and stands down elsewhere. | `crates/servyi/tests/container.rs` — the in-container stack test |
 | M51 | **The loop behind the server (ruled 2026-12-23: "just the whole context, no system message").** Where an LLM is held, a message landing in the root's context triggers the ask: the server asks with the whole context — every message's text, in order, newline-joined, as the ONE user message the client's wire already carries (a system message never enters it; over rounds the LLM sees its own earlier replies) — and records the reply into the same context, in the send's own handler, before the send answers (synchronous for now: the send waits for the loop; a mock answers in milliseconds). **`servyi-chat` gains `get_context`**: the root's whole context printed once and exit (the record of what the chat received). **The test double**: `crates/mock-llm`, a scripted recording OpenAI-compatible endpoint as a workspace binary — every request's JSON body appended to a record file, the SSE frames built as serde structs, never hand-written JSON strings. **The tests**: the unit tier (`the_llm_loop_answers_the_whole_context_over_rounds`) runs the real `Chat` client against an in-test mock endpoint over a real socket — the ruling pinned at the wire: two asks, each one user message, the second's content `"round one\nthe reply one\nround two"`; the container tier (`the_llm_loop_runs_inside_one_container`) runs ALL THREE binaries in one container — mock-llm, servyi (`--llm http://127.0.0.1:8787/v1`), servyi-chat — talking to each other at the container's own loopback, with what the LLM received (the record file, read from the mount) and what the chat received (the `get_context` output, exact) asserted from outside. A finding of the round: the message ids come from the ROOT's child counter, which lives on a process-wide singleton — in-process tests see them shifted by other tests' messages (unit tests take ids dynamically; only a fresh server process, as in a container, has deterministic ids). | `crates/servyi/src/lib.rs` — the loop in the send's handler; `crates/mock-llm` — the double; `crates/servyi/tests/server.rs`, `crates/servyi/tests/container.rs` — the two tiers |
+| M52 | **The chat's commands take clap's default spelling (ruled 2026-12-23: "You should use clap's default, so get-context is fine").** The M51 round had forced the subcommand's name to the underscored `get_context` — the ruling's own words, taken as a wire contract; the maintainer's word is that the tool's own spelling wins: the variant carries no name override, the command is `get-context`, the container test asks for it that way. | `crates/servyi-chat/src/main.rs` — the variant, nameless as derived |
 
 **What this means for the design.**
 
@@ -759,7 +760,7 @@ commands. `send <text>` sends the message to the root subagent and
 then **tails the root's context**: it tracks the ids it has printed,
 polls at a fixed interval (one second, a named constant), and prints
 any message it had not seen — all the context's messages, as they
-appear. `get_context` prints the root's whole context once, in the
+appear. `get-context` prints the root's whole context once, in the
 context's order, and exits — the record of what the chat received.
 
 **The container shape** (ruled 2026-12-22): the server runs inside
@@ -805,15 +806,18 @@ client's wire already carries exactly one; a system message never
 enters it), so over rounds the LLM sees its own earlier replies —
 and the reply is recorded into the same context before the send
 answers. The send's answer still carries the message's own id; the
-reply's id is the context's next — a tail, or a `get_context`,
+reply's id is the context's next — a tail, or a `get-context`,
 finds both. The ask is synchronous in the handler for now: the send
 waits for the loop, which a mock answers in milliseconds; an
 asynchronous worker is a later round's refinement, taken when
 something needs it.
 
 **`servyi-chat`'s two commands**: `send <text>` (the message, then
-the tail) and `get_context` — the root's whole context printed once,
-in the context's order, and exit.
+the tail) and `get-context` — the root's whole context printed once,
+in the context's order, and exit. The command's name is clap's own
+spelling of it (ruled 2026-12-23: use the derive's default; the
+underscored `get_context` of the earlier round was a name forced
+against the tool).
 
 **The test double** (`crates/mock-llm`): an OpenAI-compatible
 `chat/completions` endpoint as a binary — scripted replies, every

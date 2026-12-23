@@ -2,7 +2,8 @@
 //! has `send` — a message to the root subagent (ctxid 0), then
 //! the tail of its context: every message printed as it appears, the
 //! printed ones tracked so each prints once (design 2.11) — and
-//! `get_context` — the whole context printed once, and exit.
+//! `get-context` — the whole context printed once, and exit, its
+//! name clap's own spelling (ruled 2026-12-23).
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -45,7 +46,6 @@ enum Command {
         message: String,
     },
     /// Print the root subagent's whole context, once, and exit.
-    #[command(name = "get_context")]
     GetContext,
 }
 
