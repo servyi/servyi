@@ -236,17 +236,54 @@ fn the_llm_is_held_whole_and_validated_at_the_start() {
     assert!(serve(ip(), 0, &other.path().join("agent"), Some(broken)).is_err());
 }
 
+/// How long the endpoint waits for an ask that may not come: a fault
+/// that suppresses the asks (the LLM never held) must leave the
+/// answerer wedged in accept for ever — it gives up, and the join
+/// behind it returns.
+const NO_ASK: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often the endpoint looks for an ask while it waits.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The next ask on `listener`, or `None` when none came for
+/// [`NO_ASK`] — the wait is bounded, so the answerer always returns.
+fn next_ask(listener: &std::net::TcpListener) -> std::io::Result<Option<std::net::TcpStream>> {
+    let give_up_at = std::time::Instant::now() + NO_ASK;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                // a connection taken from a nonblocking listener is
+                // nonblocking too
+                socket.set_nonblocking(false)?;
+                return Ok(Some(socket));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= give_up_at {
+                    return Ok(None);
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The mock LLM endpoint, in a thread of this test: it answers the
 /// replies in order — the same SSE wire a real endpoint streams — and
 /// joins into every request it was asked, whole bytes, in arrival
-/// order. The record of what the server asked.
+/// order. The record of what the server asked. Its wait for each ask
+/// is bounded: where none comes, it returns with what it has.
 fn llm_endpoint(replies: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind((ip(), 0)).expect("a local port");
     let port = listener.local_addr().expect("the address").port();
     let answerer = std::thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("a listener that can look without waiting");
         let mut asked = Vec::new();
         for reply in replies {
-            let (mut socket, _) = listener.accept().expect("the ask arrives");
+            let Some(mut socket) = next_ask(&listener).expect("the ask arrives") else {
+                break;
+            };
             // everything one request says, read until a quiet gap
             use std::io::Read as _;
             socket
@@ -283,6 +320,17 @@ fn asked_body(request: &str) -> serde_json::Value {
         .position(|b| b == b'{')
         .expect("a JSON body");
     serde_json::from_str(&request[start..]).expect("the body is JSON")
+}
+
+#[test]
+fn the_endpoint_gives_up_when_no_ask_comes() {
+    // the wedge this pins: a fault that suppresses the asks (the LLM
+    // never held) would leave the answerer blocked in accept for
+    // ever — the join behind it would never return, the test hung.
+    // The endpoint gives up instead, with the record it has
+    let (_port, answerer) = llm_endpoint(vec!["never asked".to_string()]);
+    let asked = answerer.join().expect("the answerer gives up");
+    assert!(asked.is_empty(), "no ask came, none is recorded: {asked:?}");
 }
 
 #[test]
