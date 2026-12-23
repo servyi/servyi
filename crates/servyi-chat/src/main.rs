@@ -45,6 +45,7 @@ enum Command {
         message: String,
     },
     /// Print the root subagent's whole context, once, and exit.
+    #[command(name = "get_context")]
     GetContext,
 }
 

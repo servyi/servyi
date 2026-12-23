@@ -383,7 +383,12 @@ fn the_llm_loop_runs_inside_one_container() {
         .args(["timeout", "10", "/work/servyi-chat", "get_context"])
         .output()
         .expect("docker runs the chat's get_context");
-    assert!(context.status.success(), "get_context exited whole");
+    assert!(
+        context.status.success(),
+        "get_context exited whole: {}{}",
+        String::from_utf8_lossy(&context.stdout),
+        String::from_utf8_lossy(&context.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&context.stdout),
         "--- 1 ---\nround one\n--- 2 ---\nthe reply one\n--- 3 ---\nround two\n--- 4 ---\nthe reply two\n"
