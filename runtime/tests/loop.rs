@@ -1221,8 +1221,14 @@ fn the_thread_that_faults_in_the_new_code_fixes_it_not_the_asker() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     // the waiting code with the asking left to the asker alone: the
     // waiter loops without asking for a recompile of its own, so the
-    // one ask is the asker's
-    let waiting = "var GIVE_UP = 10;\nvar TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return { which: 'asked and done' }; },\n  wait: function (s) {\n    if (s.n >= GIVE_UP) { return { which: 'the old code' }; }\n    return ['new code, please', { next_transition: 'wait', n: s.n + 1 }];\n  }\n};";
+    // one ask is the asker's. Its give-up budget is generous — ten
+    // thousand ask-and-record rounds, not ten: the asker's request
+    // can be starved for seconds on a loaded two-core runner (the
+    // git subprocesses of the asker's round against the waiter's fast
+    // engine rounds — the flake, reproduced by a two-second
+    // recompile), but not for ten thousand rounds that each write the
+    // context to disk
+    let waiting = "var GIVE_UP = 10000;\nvar TRANSITIONS = {\n  ask: function (s) { return ['new code, please', { next_transition: 'swap', n: s.n }]; },\n  swap: function (s) { recompile('change.patch'); return { which: 'asked and done' }; },\n  wait: function (s) {\n    if (s.n >= GIVE_UP) { return { which: 'the old code' }; }\n    return ['new code, please', { next_transition: 'wait', n: s.n + 1 }];\n  }\n};";
     with_code(dir.path(), waiting);
     commit_code(dir.path());
     // the new code commits cleanly — its top level is fine — but the
