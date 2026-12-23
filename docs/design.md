@@ -128,6 +128,7 @@ one of its variants there; see M11.
 | M51 | **The loop behind the server (ruled 2026-12-23: "just the whole context, no system message").** Where an LLM is held, a message landing in the root's context triggers the ask: the server asks with the whole context — every message's text, in order, newline-joined, as the ONE user message the client's wire already carries (a system message never enters it; over rounds the LLM sees its own earlier replies) — and records the reply into the same context, in the send's own handler, before the send answers (synchronous for now: the send waits for the loop; a mock answers in milliseconds). **`servyi-chat` gains `get_context`**: the root's whole context printed once and exit (the record of what the chat received). **The test double**: `crates/mock-llm`, a scripted recording OpenAI-compatible endpoint as a workspace binary — every request's JSON body appended to a record file, the SSE frames built as serde structs, never hand-written JSON strings. **The tests**: the unit tier (`the_llm_loop_answers_the_whole_context_over_rounds`) runs the real `Chat` client against an in-test mock endpoint over a real socket — the ruling pinned at the wire: two asks, each one user message, the second's content `"round one\nthe reply one\nround two"`; the container tier (`the_llm_loop_runs_inside_one_container`) runs ALL THREE binaries in one container — mock-llm, servyi (`--llm http://127.0.0.1:8787/v1`), servyi-chat — talking to each other at the container's own loopback, with what the LLM received (the record file, read from the mount) and what the chat received (the `get_context` output, exact) asserted from outside. A finding of the round: the message ids come from the ROOT's child counter, which lives on a process-wide singleton — in-process tests see them shifted by other tests' messages (unit tests take ids dynamically; only a fresh server process, as in a container, has deterministic ids). | `crates/servyi/src/lib.rs` — the loop in the send's handler; `crates/mock-llm` — the double; `crates/servyi/tests/server.rs`, `crates/servyi/tests/container.rs` — the two tiers |
 | M52 | **The chat's commands take clap's default spelling (ruled 2026-12-23: "You should use clap's default, so get-context is fine").** The M51 round had forced the subcommand's name to the underscored `get_context` — the ruling's own words, taken as a wire contract; the maintainer's word is that the tool's own spelling wins: the variant carries no name override, the command is `get-context`, the container test asks for it that way. | `crates/servyi-chat/src/main.rs` — the variant, nameless as derived |
 | M53 | **The chat has no "tail" of its own (ruled 2026-12-23: "Why do you have `send_then_tail`? … the chat should in the background periodically get_context, enumerate over all received messages, and print the unseen ones").** The M47 round had shaped the send as *send then tail* — a concept of its own beside `poll`. The ruling unifies: `send` sends; the background is `get_context` periodically — all received messages enumerated, the unseen printed — and the `get-context` command is the same `get_context`, once, printed whole. `send_then_tail` is dissolved into `send_and_watch` (the send, then `watch`) and `get_context` (one connection, one poll, the messages) shared by the command and the background. | `crates/servyi-chat/src/main.rs` — the restructure |
+| M54 | **No compound where none is needed (ruled 2026-12-23: "What is send_and_watch?").** The M53 restructure had replaced one invented compound (`send_then_tail`) with another (`send_and_watch`) — the send command's run, named as if a concept. Flattened: the `send` arm states its two steps itself — one connection, the send, then `watch` (the background) — and the concepts left are the ones the ruling names: `send`, `get_context`, and the background. | `crates/servyi-chat/src/main.rs` — the flattened arm |
 
 **What this means for the design.**
 
@@ -757,12 +758,12 @@ framework's socket connection uses.
   summary where the thread sees one), in the context's order.
 
 **`servyi-chat`** takes `--ip` with the same default, and has two
-commands. `send <text>` sends the message to the root subagent; the
-chat keeps running, and **in the background `get_context` runs once a
-second**: all the received messages enumerated, the unseen ones
-printed — each tracked, so each prints once (ruled 2026-12-23; there
-is no "tail" of its own — the background is `get_context`,
-periodically). `get-context` prints the root's whole context once,
+commands. `send <text>` sends the message to the root subagent — one
+connection, the send — and then the background takes over: **the chat
+keeps running, `get_context` once a second**, all the received
+messages enumerated, the unseen ones printed — each tracked, so each
+prints once (ruled 2026-12-23; there is no "tail" of its own — the
+background is `get_context`, periodically). `get-context` prints the root's whole context once,
 in the context's order, and exits — the record of what the chat
 received.
 

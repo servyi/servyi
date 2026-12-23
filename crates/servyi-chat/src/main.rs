@@ -52,7 +52,15 @@ enum Command {
 fn main() {
     let arguments = Arguments::parse();
     let failed = match arguments.command {
-        Command::Send { message } => send_and_watch(arguments.ip, arguments.port, &message).err(),
+        // the send command's two steps, stated here: the message out
+        // on one connection, then the background — `get_context`
+        // periodically, the unseen messages printed
+        Command::Send { message } => (|| {
+            let mut conn = TcpConnection::connect(arguments.ip, arguments.port)?;
+            run_send(&mut conn, &message)?;
+            watch(arguments.ip, arguments.port)
+        })()
+        .err(),
         Command::GetContext => print_context(arguments.ip, arguments.port).err(),
     };
     if let Some(failed) = failed {
@@ -77,20 +85,10 @@ fn get_context(ip: IpAddr, port: u16) -> Result<Vec<Seen>, String> {
     run_poll(&mut conn)
 }
 
-/// The send, then the background: the message goes out, and the chat
-/// keeps running, `get_context` periodically in the background, every
-/// received message enumerated, the unseen ones printed (ruled
-/// 2026-12-23). Returns when a `get_context` fails; between them it
-/// sleeps.
-fn send_and_watch(ip: IpAddr, port: u16, message: &str) -> Result<(), String> {
-    let mut conn = TcpConnection::connect(ip, port)?;
-    run_send(&mut conn, message)?;
-    watch(ip, port)
-}
-
-/// The background: `get_context` once a second, all the received
-/// messages enumerated, the unseen ones printed — each tracked, so
-/// each prints once.
+/// The background: the chat keeps running, `get_context` periodically
+/// — once a second, every received message enumerated, the unseen
+/// ones printed (ruled 2026-12-23). Returns when a `get_context`
+/// fails; between them it sleeps.
 fn watch(ip: IpAddr, port: u16) -> Result<(), String> {
     let mut printed = HashSet::new();
     loop {
