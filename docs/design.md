@@ -121,6 +121,14 @@ one of its variants there; see M11.
 | M44 | **Every fail path of the ask and the swap, enumerated; the reachable ones pinned.** The asks' validation arms — a patch named as an absolute path, one named outside the agent's tree, and the call with no patch at all — were reachable and untested: each is now pinned, refused in its own words with the run going on. The swap-time application failure — the patch corrupted after the ask's own check passed (the script's own hand is what can do it: the transition writes the patch file between the ask and the boundary) — is pinned too: git's own message for the corruption is the asking thread's to read, the old code running on, nothing applied, one commit. The defensive paths — the patched-code read failure, `git am` failing at the commit, the swallowed restore failures (which degrade to an application failure at worst), the caller-not-joined and the boundary's no-code — are `?`-propagated or unreachable from the script and stay unpinned, named here as the honest remainder. | `runtime/tests/loop.rs` — `the_bad_asks_are_refused_with_their_own_words`, `a_patch_corrupted_after_the_ask_is_reported_and_the_old_one_runs` |
 | M45 | **No failure of the ask or the swap is silent — and M44's remainder was wrong in one part.** The `git am` failure at the commit was mis-classified as defensive: a **bare diff** with no mail headers passes the ask's own `git apply --check` and is taken, and `am` is what meets the shape at the commit — reachable and now pinned (git's own message `Patch format detection failed` the asking thread's to read, the old code standing, nothing committed, the try undone before the commit that failed). The swallowed restores report: the wipe's failure rejects the application, the revert's failure joins the compile report, the restore-before-commit's failure fails the commit — never `let _`. And no ask is made silently: a caller that has not joined, and a missing agent directory, are failures the asking thread reads, not silent no-ops. What remains of the remainder: the patched-code read failure — already reported, and unable to fire while the apply that just wrote the file succeeds. | `runtime/tests/loop.rs` — `a_bare_diff_is_taken_by_the_ask_and_refused_by_the_commit` |
 | M46 | **The refactoring review — a real bug found, and the boundary simplified.** The bug: the boundary derived the agent directory from the patch's location (`patch_file.parent()`), correct only for a patch at the tree's root — every test used one. A patch named in a **subdirectory** (where it is stored is not where it applies) passed the ask's own checks and then broke the swap: the restore checked out `code.ts` in the patch's directory, and the swap failed on a file that was never there. Pinned and fixed — the agent directory is the store's, never derived. The simplification: the boundary's M22-era accumulation of `agent`/`patch_file` Options is one helper now — `patched_code`, an agent-to-try `?` chain carrying the fix — and the redundant `drop` of the setup lock's guard (the scope ended one line later) is gone. | `runtime/tests/loop.rs` — `a_patch_in_a_subdirectory_is_swapped_like_one_at_the_root` |
+| M47 | **The binaries, ruled and built: servyi and servyi-chat, servatui over TCP (2.11).** The server takes no argument — its agent folder made in the cwd, `--agent` moving it, `--ip` binding (else the loopback) — and serves the root subagent's two protocols over a TCP `RawConnection` with the framework's own framing: `send` records into the root's context, `poll` answers its visible messages structured (`ContextStore::messages_of`, the context's order, the summary where the thread sees one). The startup the binary owns (#27, #35): the folder made, git ensured, the code committed where it is new — the commit gated on `git diff --cached --quiet`, for git writes `nothing to commit` to stdout with an empty stderr — and a stray change to `code.ts` stashed and reset **before** anything could commit it, so the startup itself can never make a stray permanent. The chat's `send`: the message to the root, then the tail — one command per connection (the framework serves one per connection, a closed connection taught the tail to reconnect each poll), the printed ids tracked in a set, one poll per second, each message printed once as it appears. | `crates/servyi/tests/server.rs`, `crates/servyi-chat/tests/tail.rs`, `runtime/tests/loop.rs` — the messages_of pin |
+| M48 | **The container shape and the LLM the server will ask (ruled by the question 2026-12-22).** The protocol is plain TCP with the framework's framing — address-agnostic — but the loopback default serves the chat that runs *beside* the server: inside a container, `--ip 0.0.0.0` binds the address the chat reaches from outside. Pinned: the server bound to the unspecified address serves the chat that connects at the host's own address. And `--llm`/`--model` (the `SERVYI_LLM_BASE`/`SERVYI_LLM_MODEL` convention the fallback, `host.docker.internal:8787` the in-container base) hold servex's client from the start, whole-or-neither (a model without the address names nothing), built and validated at bind — a malformed address is a failed start. No key, ever: the client takes an address and nothing else. | `crates/servyi/tests/server.rs` — `the_server_serves_off_the_loopback`, `the_llm_is_held_whole_and_validated_at_the_start` |
+| M49 | **The default bind is every interface (ruled 2026-12-22), and the end-to-end runs inside a real container.** The server's `--ip` default is `0.0.0.0` — a chat beside it and a chat through a container boundary both reach it — while the **chat** connects to the loopback by default (`CHAT_IP`, the address of the server that runs beside it). The E2E (`the_server_serves_inside_a_real_container`): the server's binary in a real docker container — debian with git installed, the working directory mounted, the port published — the client outside; the send and the poll round-trip through the boundary, and the agent folder the startup made *inside* (the repository, the committed code, #27) is read from the mount outside. Runs where a runtime exists — CI's runner has docker; the sandbox here has none, and the test says so and stands down rather than pass vacuously (the availability-gated tier). The wait is bounded (240s), the port a free one on the host, the container cleaned up. | `crates/servyi/tests/container.rs` — the round-trip and the mount's repository |
+| M50 | **The whole stack runs inside one container (ruled 2026-12-22: "you should be able to run a real end-to-end test fully inside the container, no?").** `the_whole_stack_runs_inside_one_container`: both binaries in one container — the chat started with `docker exec` in the same container (its namespaces: the loopback it connects at is the container's own — the defaults pairing carried: the server bound every interface, the chat connected at the loopback), bounded by a `timeout` (its tail runs forever by design; the timeout's kill is the expected exit, the output is what is asserted). The message's id is pinned from the server's own poll answer — the context's own numbering, `1` for the first message, not the dotted form (the round's first finding, caught by CI on the guessed `0.1`) — and the chat's stdout must agree: `sent as <id>`, the tail's `--- <id> ---` with the message. Two clients, one answer; no output parsing anywhere (the custom-parser lint's honest answer: there is nothing to parse). The chat binary's path is found through `CARGO_TARGET_DIR` (or the workspace's `target/`), `debug` profile — a cross-crate binary has no `CARGO_BIN_EXE_`. Same availability gate: runs where a runtime exists, says so and stands down elsewhere. | `crates/servyi/tests/container.rs` — the in-container stack test |
+| M51 | **The loop behind the server (ruled 2026-12-23: "just the whole context, no system message").** Where an LLM is held, a message landing in the root's context triggers the ask: the server asks with the whole context — every message's text, in order, newline-joined, as the ONE user message the client's wire already carries (a system message never enters it; over rounds the LLM sees its own earlier replies) — and records the reply into the same context, in the send's own handler, before the send answers (synchronous for now: the send waits for the loop; a mock answers in milliseconds). **`servyi-chat` gains `get_context`**: the root's whole context printed once and exit (the record of what the chat received). **The test double**: `crates/mock-llm`, a scripted recording OpenAI-compatible endpoint as a workspace binary — every request's JSON body appended to a record file, the SSE frames built as serde structs, never hand-written JSON strings. **The tests**: the unit tier (`the_llm_loop_answers_the_whole_context_over_rounds`) runs the real `Chat` client against an in-test mock endpoint over a real socket — the ruling pinned at the wire: two asks, each one user message, the second's content `"round one\nthe reply one\nround two"`; the container tier (`the_llm_loop_runs_inside_one_container`) runs ALL THREE binaries in one container — mock-llm, servyi (`--llm http://127.0.0.1:8787/v1`), servyi-chat — talking to each other at the container's own loopback, with what the LLM received (the record file, read from the mount) and what the chat received (the `get_context` output, exact) asserted from outside. A finding of the round: the message ids come from the ROOT's child counter, which lives on a process-wide singleton — in-process tests see them shifted by other tests' messages (unit tests take ids dynamically; only a fresh server process, as in a container, has deterministic ids). | `crates/servyi/src/lib.rs` — the loop in the send's handler; `crates/mock-llm` — the double; `crates/servyi/tests/server.rs`, `crates/servyi/tests/container.rs` — the two tiers |
+| M52 | **The chat's commands take clap's default spelling (ruled 2026-12-23: "You should use clap's default, so get-context is fine").** The M51 round had forced the subcommand's name to the underscored `get_context` — the ruling's own words, taken as a wire contract; the maintainer's word is that the tool's own spelling wins: the variant carries no name override, the command is `get-context`, the container test asks for it that way. | `crates/servyi-chat/src/main.rs` — the variant, nameless as derived |
+| M53 | **The chat has no "tail" of its own (ruled 2026-12-23: "Why do you have `send_then_tail`? … the chat should in the background periodically get_context, enumerate over all received messages, and print the unseen ones").** The M47 round had shaped the send as *send then tail* — a concept of its own beside `poll`. The ruling unifies: `send` sends; the background is `get_context` periodically — all received messages enumerated, the unseen printed — and the `get-context` command is the same `get_context`, once, printed whole. `send_then_tail` is dissolved into `send_and_watch` (the send, then `watch`) and `get_context` (one connection, one poll, the messages) shared by the command and the background. | `crates/servyi-chat/src/main.rs` — the restructure |
+| M54 | **No compound where none is needed (ruled 2026-12-23: "What is send_and_watch?").** The M53 restructure had replaced one invented compound (`send_then_tail`) with another (`send_and_watch`) — the send command's run, named as if a concept. Flattened: the `send` arm states its two steps itself — one connection, the send, then `watch` (the background) — and the concepts left are the ones the ruling names: `send`, `get_context`, and the background. | `crates/servyi-chat/src/main.rs` — the flattened arm |
 
 **What this means for the design.**
 
@@ -707,6 +715,125 @@ thread's view changes — a `summarize`, `delete`, `unfold` or `send` that
 touches it (2.6).
 
 **[Q9]**
+
+### 2.11 The binaries
+
+**Specified** (ruled 2026-12-22, for #20 and #22). Two binary crates,
+connected by servatui: `servyi` is the server, `servyi-chat` the
+client that talks to it.
+
+**`servyi`** takes no argument. It makes its **agent folder in the
+cwd** — the default is `agent/` under the working directory, the
+store's root the cwd itself. `--agent <path>` overrides where the
+folder sits; `--ip <ip>` binds a specific address, and otherwise the
+server binds **every interface, `0.0.0.0`** (ruled 2026-12-22) — a
+chat beside it and a chat through a container boundary both reach it.
+The port is a fixed default of the workspace's own, `7331`, a named
+constant in the crate. The **chat** connects to the loopback by
+default — `127.0.0.1`, where the server it talks to runs beside it.
+
+**The startup** is the server's first work, the two issues the binary
+owns: the agent folder is created, **git is ensured and the agent's
+repository created** — `git init` where there is none, and the code
+committed as the first commit where the repository is fresh (#27,
+said 2026-12-11: the agent must always live in a git repository, and
+it is the binary's job) — and **any change to `code.ts` is stashed and
+the file reset to the last committed version** (#35), so the committed
+code is what the agent runs from.
+
+**The connection** is servatui's protocol machinery over TCP: the
+protocols are the same type-state chains, run by `Protocol::run_client`
+on the client and served by `ServerHandle::handle_connection` on the
+server — both are generic over the connection, and the binaries give
+them a TCP one with the same newline-delimited JSON framing the
+framework's socket connection uses.
+
+**The protocols**, for now, serve the root subagent alone — context id
+`0`, `ContextId::root()`:
+
+- `send <text>` — the message is recorded into the root's context, and
+  the server answers with the message's id.
+- `poll` — the server answers with the root's visible messages, each
+  its id and the text the context renders for it (the full text, or a
+  summary where the thread sees one), in the context's order.
+
+**`servyi-chat`** takes `--ip` with the same default, and has two
+commands. `send <text>` sends the message to the root subagent — one
+connection, the send — and then the background takes over: **the chat
+keeps running, `get_context` once a second**, all the received
+messages enumerated, the unseen ones printed — each tracked, so each
+prints once (ruled 2026-12-23; there is no "tail" of its own — the
+background is `get_context`, periodically). `get-context` prints the root's whole context once,
+in the context's order, and exits — the record of what the chat
+received.
+
+**The container shape** (ruled 2026-12-22): the server runs inside
+the container and the chat outside it — and the default bind of
+every interface serves both, the chat beside it and the chat through
+the boundary. The protocol is plain TCP with the framework's framing:
+address-agnostic, nothing of it is loopback's own. The end-to-end
+proof runs where a container runtime exists (CI's runner has docker;
+the development sandbox here has none): the server's binary in a real
+container — debian with git, the mounted working directory — the
+client outside, through the published port; the agent folder the
+startup made inside is read from the mount. A second test runs the
+**whole stack inside one container** — the chat started with
+`docker exec` in the same container (its own namespaces: the loopback
+it connects at is the container's, which is the defaults pairing
+proved — the server bound every interface, the chat connected at
+the loopback), bounded by a `timeout` because its tail runs forever
+by design. The message's id is pinned from the server's own poll
+answer (the context's numbering: the first message is `1`), and the
+chat's stdout must agree with it — two clients, one answer, and no
+output parsing anywhere: the id is never scraped out of anyone's
+output.
+
+**The LLM the server asks** (the wiring ruled 2026-12-22, the loop
+ruled 2026-12-23): `--llm <base url>` and `--model <model>` — the
+servex service's address and the model, the same two the runtime's
+client takes, held by the server from the start. The environment's
+convention holds: `SERVYI_LLM_BASE` and `SERVYI_LLM_MODEL` are the
+flags' fallbacks, and inside a container the base is
+`http://host.docker.internal:8787` — the service on the host, where
+the keys may live. The server builds and validates the client at
+startup (a malformed address is a failed start); it holds **no key,
+ever** — the client takes an address and nothing else. Where the
+flags are absent the server starts without an LLM held: it asks
+nothing, and the sends are records alone.
+
+**The loop behind the server** (ruled 2026-12-23: *just the whole
+context, no system message*): where an LLM is held, a message landing
+in the root's context is not the last word. The ask happens in the
+send's own handler — the server asks with the whole context: every
+message's text, in the context's order, as one user message (the
+client's wire already carries exactly one; a system message never
+enters it), so over rounds the LLM sees its own earlier replies —
+and the reply is recorded into the same context before the send
+answers. The send's answer still carries the message's own id; the
+reply's id is the context's next — a tail, or a `get-context`,
+finds both. The ask is synchronous in the handler for now: the send
+waits for the loop, which a mock answers in milliseconds; an
+asynchronous worker is a later round's refinement, taken when
+something needs it.
+
+**`servyi-chat`'s two commands**: `send <text>` (the message, then
+the tail) and `get-context` — the root's whole context printed once,
+in the context's order, and exit. The command's name is clap's own
+spelling of it (ruled 2026-12-23: use the derive's default; the
+underscored `get_context` of the earlier round was a name forced
+against the tool).
+
+**The test double** (`crates/mock-llm`): an OpenAI-compatible
+`chat/completions` endpoint as a binary — scripted replies, every
+request's JSON body appended to a record file, the SSE frames built
+as the JSON they are (serde structs, never hand-written strings).
+The whole loop is tested against the real wire with no key
+anywhere: what the mock records is what the server asked.
+
+*Left open, for the rounds that follow*: the engine behind the loop,
+the default agent code and its system prompt (#22), subtasks (#16),
+the TypeScript step (#21), the fence semantics of a reply (#7), and
+what a future `run` prints.
 
 ## 3. The loop of one thread
 

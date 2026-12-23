@@ -303,6 +303,33 @@ impl ContextStore {
         Ok(view.context(&self.messages))
     }
 
+    /// The messages a thread sees, structured: each its id and the text
+    /// its context renders for it (the full text, or a summary where the
+    /// thread sees one), in the context's order — the polling view of
+    /// 2.11, for a client that tracks what it has printed.
+    pub fn messages_of(&self, thread: &str) -> io::Result<Vec<(String, String)>> {
+        let view = self
+            .views
+            .get(thread)
+            .ok_or_else(|| unknown_thread(thread))?;
+        let mut messages = Vec::new();
+        for id in &view.order {
+            // a message the store does not hold renders no block; a
+            // view may name one — a hand-edited file, a memory file
+            // since removed — and the listing skips it, as the context
+            // does
+            if !self.messages.contains_key(id) {
+                continue;
+            }
+            let text = match view.summary(id) {
+                Some(summary) => summary,
+                None => full_text(&self.messages, id),
+            };
+            messages.push((id.clone(), text));
+        }
+        Ok(messages)
+    }
+
     /// `get_content`: the full text of a message.
     pub fn content(&self, message: &str) -> Option<String> {
         self.messages.get(message).map(|text| text.clone())
