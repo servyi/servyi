@@ -205,6 +205,11 @@ impl ContextStore {
         }
     }
 
+    /// The names of every thread the store holds a view for.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.views.iter().map(|entry| entry.key().clone()).collect()
+    }
+
     /// The highest number `thread` gave a child, as the files record it.
     pub fn last_child(&self, thread: &str) -> Option<u64> {
         self.last_child.get(thread).map(|last| *last)

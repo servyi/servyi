@@ -417,6 +417,17 @@ impl Runner {
         self.host(t, || {
             engine::record_from_host(vm, id, fault).map(|_message| ())
         })?;
+        let others: Vec<String> = self
+            .store
+            .names()
+            .into_iter()
+            .filter(|other| other != name)
+            .collect();
+        for other in others {
+            if let Some(ctx) = ContextId::from_name(&other) {
+                let _rode = self.store.record(&ctx, fault);
+            }
+        }
         let reply = self.host(t, || {
             let context = self
                 .store
