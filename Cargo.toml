@@ -1,7 +1,7 @@
 [workspace]
 # `servyi`: the host of `docs/design.md` — threads, contexts and states on an
 # embeddable engine.
-members = ["runtime", "crates/servyi", "crates/servyi-chat"]
+members = ["runtime", "crates/servyi", "crates/servyi-chat", "crates/mock-llm"]
 
 # A workspace without a package at its root would resolve features the old
 # way, as one pool for every member; this keeps each crate's own.

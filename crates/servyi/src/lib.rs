@@ -1,11 +1,14 @@
 //! The `servyi` server: the agent's home and its servatui protocols
 //! (design 2.11). The binary takes no argument — the agent folder is
-//! made in the cwd, `--agent` moves it, `--ip` binds the address —
-//! runs the startup the binary owns (the agent's git repository, #27;
-//! the stash and reset of `code.ts`, #35), and serves the protocols
-//! over TCP. For now the protocols serve the root subagent alone:
-//! `send` records a message into its context, `poll` answers the
-//! messages it sees.
+//! made in the cwd, `--agent` moves it, `--ip` binds the address,
+//! `--llm`/`--model` hold the LLM — runs the startup the binary owns
+//! (the agent's git repository, #27; the stash and reset of
+//! `code.ts`, #35), and serves the protocols over TCP. For now the
+//! protocols serve the root subagent alone: `send` records a message
+//! into its context — and, where an LLM is held, asks the whole
+//! context and records the reply into the same context (the loop
+//! behind the server, ruled 2026-12-23: just the whole context, no
+//! system message) — and `poll` answers the messages it sees.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -16,6 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use servyi_runtime::context::ContextStore;
 use servyi_runtime::context_id::ContextId;
+use servyi_runtime::llm::Llm as _;
 use servyi_servatui::{Protocol, RawConnection, ServerHandle};
 
 /// The address the server binds when `--ip` says nothing: every
@@ -131,6 +135,9 @@ pub struct Seen {
 
 /// The `send` protocol: the text is recorded into the root subagent's
 /// context, and the server answers with the id the message took.
+/// Where an LLM is held, the message that just landed is not the last
+/// word: the whole context is asked — the reply recorded into the
+/// same context, where a tail finds it.
 pub fn send_protocol() -> Protocol {
     servyi_servatui::Plugin::new(SEND_COMMAND, SEND_HELP)
         .parse(|args: &str| Ok(args.to_string()))
@@ -140,6 +147,18 @@ pub fn send_protocol() -> Protocol {
                 .store
                 .record(ContextId::root(), &text)
                 .map_err(|e| e.to_string())?;
+            // the loop behind the server (ruled 2026-12-23): the ask
+            // happens in the send's own handler — its answer carries
+            // the loop's completion, and the reply is in the context
+            // before the id is answered
+            if let Some(llm) = &home.llm {
+                let context = whole_context(home)?;
+                let reply = llm.ask(&context)?;
+                let _replied = home
+                    .store
+                    .record(ContextId::root(), &reply)
+                    .map_err(|e| e.to_string())?;
+            }
             Ok(Sent { id })
         })
         .client(|sent: Sent, out, _input| {
@@ -148,6 +167,24 @@ pub fn send_protocol() -> Protocol {
         })
         .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
 }
+
+/// The whole context, as the LLM is asked with it (ruled 2026-12-23):
+/// every message's text, in the context's order, as one user message
+/// — no system message, nothing else in the ask.
+fn whole_context(home: &Home) -> Result<String, String> {
+    let messages = home
+        .store
+        .messages_of(&ContextId::root().to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(messages
+        .into_iter()
+        .map(|(_id, text)| text)
+        .collect::<Vec<_>>()
+        .join(CONTEXT_JOIN))
+}
+
+/// What joins the context's messages into the one ask: a newline.
+const CONTEXT_JOIN: &str = "\n";
 
 /// The `poll` protocol: the server answers with the messages the root
 /// subagent sees — each its id and the text its context renders — in

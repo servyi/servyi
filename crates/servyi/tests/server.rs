@@ -236,6 +236,183 @@ fn the_llm_is_held_whole_and_validated_at_the_start() {
     assert!(serve(ip(), 0, &other.path().join("agent"), Some(broken)).is_err());
 }
 
+/// The mock LLM endpoint, in a thread of this test: it answers the
+/// replies in order — the same SSE wire a real endpoint streams — and
+/// joins into every request it was asked, whole bytes, in arrival
+/// order. The record of what the server asked.
+fn llm_endpoint(replies: Vec<String>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind((ip(), 0)).expect("a local port");
+    let port = listener.local_addr().expect("the address").port();
+    let answerer = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for reply in replies {
+            let (mut socket, _) = listener.accept().expect("the ask arrives");
+            // everything one request says, read until a quiet gap
+            use std::io::Read as _;
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+                .expect("a read timeout");
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                    Err(_) => break, // the request leaves a gap
+                }
+            }
+            asked.push(String::from_utf8_lossy(&bytes).into_owned());
+            use std::io::Write as _;
+            use std::net::Shutdown;
+            let content = serde_json::to_string(&reply).expect("the reply is JSON");
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":{content}}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let _ = socket.write_all(answer.as_bytes());
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        asked
+    });
+    (port, answerer)
+}
+
+/// The JSON body of one recorded request, from its first brace.
+fn asked_body(request: &str) -> serde_json::Value {
+    let start = request
+        .bytes()
+        .position(|b| b == b'{')
+        .expect("a JSON body");
+    serde_json::from_str(&request[start..]).expect("the body is JSON")
+}
+
+#[test]
+fn the_llm_loop_answers_the_whole_context_over_rounds() {
+    // the ruling this pins (2026-12-23): the ask is JUST the whole
+    // context, no system message — one user message whose content is
+    // every message's text, in the context's order
+    let (port, answerer) = llm_endpoint(vec![
+        "the reply one".to_string(),
+        "the reply two".to_string(),
+    ]);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let agent = dir.path().join("agent");
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let held = servyi_runtime::llm::ChatConfig::new(&base, "the-model");
+    let bound = serve(ip(), 0, &agent, Some(held)).expect("the server binds");
+
+    // round one: the send answers with the message's id, and the
+    // reply has landed in the same context before it did
+    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
+    let protocol = send_protocol();
+    conn.send_typed(&protocol.name)
+        .expect("the command is sent");
+    let raw = protocol
+        .run_client(
+            "round one",
+            conn_repl(&mut conn),
+            &mut BufferConsole::new(),
+            &mut NoInput,
+        )
+        .expect("the send runs");
+    let sent: servyi::Sent = serde_json::from_slice(&raw).expect("the answer is read");
+    let first_id = sent.id.clone();
+
+    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
+    let protocol = poll_protocol();
+    conn.send_typed(&protocol.name)
+        .expect("the command is sent");
+    let raw = protocol
+        .run_client(
+            "",
+            conn_repl(&mut conn),
+            &mut BufferConsole::new(),
+            &mut NoInput,
+        )
+        .expect("the poll runs");
+    let seen = seen_of(&raw).expect("the answer is read");
+    // the ids are not pinned here: the root's child counter is a
+    // process-wide singleton, so other tests' messages shift them —
+    // what is pinned is the ORDER, the texts, and that the reply took
+    // the next id of its own
+    let seen: Vec<(String, String)> = seen.into_iter().map(|one| (one.id, one.text)).collect();
+    assert_eq!(
+        seen.iter()
+            .map(|(_id, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["round one", "the reply one"]
+    );
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0].0, first_id);
+    let reply_one = seen[1].0.clone();
+
+    // round two: the context the LLM is asked with carries the first
+    // exchange — the whole context, over rounds
+    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
+    let protocol = send_protocol();
+    conn.send_typed(&protocol.name)
+        .expect("the command is sent");
+    let raw = protocol
+        .run_client(
+            "round two",
+            conn_repl(&mut conn),
+            &mut BufferConsole::new(),
+            &mut NoInput,
+        )
+        .expect("the send runs");
+    let second: servyi::Sent = serde_json::from_slice(&raw).expect("the answer is read");
+    assert_ne!(sent.id, second.id);
+
+    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
+    let protocol = poll_protocol();
+    conn.send_typed(&protocol.name)
+        .expect("the command is sent");
+    let raw = protocol
+        .run_client(
+            "",
+            conn_repl(&mut conn),
+            &mut BufferConsole::new(),
+            &mut NoInput,
+        )
+        .expect("the poll runs");
+    let seen: Vec<(String, String)> = seen_of(&raw)
+        .expect("the answer is read")
+        .into_iter()
+        .map(|one| (one.id, one.text))
+        .collect();
+    assert_eq!(
+        seen.iter()
+            .map(|(_id, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["round one", "the reply one", "round two", "the reply two"]
+    );
+    assert_eq!(seen[0].0, first_id);
+    assert_eq!(seen[1].0, reply_one);
+    assert_ne!(seen[2].0, seen[3].0);
+
+    // what the LLM received: two asks, each ONE user message — no
+    // system message — the first the context at round one, the second
+    // the context at round two: the whole context, its own earlier
+    // reply included
+    let asked = answerer.join().expect("the answerer is done");
+    assert_eq!(asked.len(), 2, "the asks, in order");
+    let first = asked_body(&asked[0]);
+    assert_eq!(
+        first["messages"],
+        serde_json::json!([{ "role": "user", "content": "round one" }]),
+        "{first}"
+    );
+    assert_eq!(first["model"], "the-model", "{first}");
+    let second = asked_body(&asked[1]);
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([{
+            "role": "user",
+            "content": "round one\nthe reply one\nround two"
+        }]),
+        "{second}"
+    );
+}
+
 /// reborrow a connection as the trait object the protocols take
 fn conn_repl(conn: &mut TcpConnection) -> &mut dyn servyi_servatui::RawConnection {
     conn

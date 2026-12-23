@@ -152,9 +152,10 @@ fn the_server_serves_inside_a_real_container() {
         .expect("docker stops the container");
 }
 
-/// The chat binary's path: the same build this test was built by, in
-/// the target directory that build used.
-fn chat_binary() -> PathBuf {
+/// A workspace binary's path: the same build this test was built by,
+/// in the target directory that build used. A cross-crate binary has
+/// no `CARGO_BIN_EXE_` — only this crate's own does.
+fn workspace_binary(name: &str) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest
         .ancestors()
@@ -163,10 +164,10 @@ fn chat_binary() -> PathBuf {
     let target = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root.join("target"));
-    let binary = target.join("debug").join("servyi-chat");
+    let binary = target.join("debug").join(name);
     assert!(
         binary.exists(),
-        "the chat binary is not built: {}",
+        "the binary is not built: {}",
         binary.display()
     );
     binary
@@ -183,8 +184,11 @@ fn the_whole_stack_runs_inside_one_container() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let _bytes = std::fs::copy(env!("CARGO_BIN_EXE_servyi"), dir.path().join("servyi"))
         .expect("the server binary is copied");
-    let _bytes = std::fs::copy(chat_binary(), dir.path().join("servyi-chat"))
-        .expect("the chat binary is copied");
+    let _bytes = std::fs::copy(
+        workspace_binary("servyi-chat"),
+        dir.path().join("servyi-chat"),
+    )
+    .expect("the chat binary is copied");
     let port = free_port();
     let run = Command::new("docker")
         .args(["run", "--rm", "-d"])
@@ -274,6 +278,148 @@ fn the_whole_stack_runs_inside_one_container() {
     assert_eq!(
         String::from_utf8_lossy(&committed.stdout).trim(),
         "the first code"
+    );
+
+    let _stop = Command::new("docker")
+        .args(["rm", "-f", &container])
+        .output()
+        .expect("docker stops the container");
+}
+
+/// The JSON body of one recorded request, from its first brace.
+fn asked_body(request: &str) -> serde_json::Value {
+    let start = request
+        .bytes()
+        .position(|b| b == b'{')
+        .expect("a JSON body");
+    serde_json::from_str(&request[start..]).expect("the body is JSON")
+}
+
+#[test]
+fn the_llm_loop_runs_inside_one_container() {
+    if !docker_works() {
+        // no runtime here: this test stands down — it runs where one
+        // exists (CI), and says so instead of passing vacuously
+        eprintln!("no docker: the in-container LLM loop stands down");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for name in ["servyi", "servyi-chat", "mock-llm"] {
+        let _bytes = std::fs::copy(workspace_binary(name), dir.path().join(name))
+            .expect("the binary is copied");
+    }
+    // the whole loop inside one container: the mock LLM (the wire's
+    // stand-in, recording what it is asked), the server holding it,
+    // the chat talking to the server — each in the container, talking
+    // to the next at the container's own loopback
+    let port = free_port();
+    let run = Command::new("docker")
+        .args(["run", "--rm", "-d"])
+        .arg("-v")
+        .arg(format!("{}:/work", dir.path().display()))
+        .arg("-w")
+        .arg("/work")
+        .arg("-p")
+        .arg(format!("{port}:{DEFAULT_PORT}"))
+        .arg(IMAGE)
+        .args(["sh", "-c"])
+        .arg(
+            "apt-get update -qq >/dev/null \
+             && apt-get install -y -qq git >/dev/null \
+             && (./mock-llm --port 8787 \
+                 --reply 'the reply one' --reply 'the reply two' \
+                 --record /work/llm.log &) \
+             && exec ./servyi --llm http://127.0.0.1:8787/v1 \
+                 --model the-model >/work/server.log 2>&1",
+        )
+        .output()
+        .expect("docker runs the container");
+    assert!(
+        run.status.success(),
+        "docker refused the container: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let container = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    // the observation window: the server answers a full round-trip
+    assert!(wait_for(ip(), port), "the container's server never came up");
+
+    // round one, from inside: the send waits for the loop (the ask is
+    // in the send's own handler), the tail prints the exchange — its
+    // timeout is the expected exit, the output is what is asserted
+    let round_one = Command::new("docker")
+        .args(["exec", &container])
+        .args(["timeout", "8", "/work/servyi-chat"])
+        .args(["send", "round one"])
+        .output()
+        .expect("docker runs the chat's first round");
+    let round_one = String::from_utf8_lossy(&round_one.stdout).to_string();
+    assert!(round_one.contains("sent as 1"), "{round_one}");
+    assert!(
+        round_one.contains("--- 1 ---") && round_one.contains("round one"),
+        "{round_one}"
+    );
+    assert!(
+        round_one.contains("--- 2 ---") && round_one.contains("the reply one"),
+        "{round_one}"
+    );
+
+    // round two: the context the LLM is asked with now carries the
+    // first exchange
+    let round_two = Command::new("docker")
+        .args(["exec", &container])
+        .args(["timeout", "8", "/work/servyi-chat"])
+        .args(["send", "round two"])
+        .output()
+        .expect("docker runs the chat's second round");
+    let round_two = String::from_utf8_lossy(&round_two.stdout).to_string();
+    assert!(round_two.contains("sent as 3"), "{round_two}");
+
+    // what servyi-chat received from servyi: the whole context, once,
+    // in the context's order — the record of the exchange
+    let context = Command::new("docker")
+        .args(["exec", &container])
+        .args(["timeout", "10", "/work/servyi-chat", "get_context"])
+        .output()
+        .expect("docker runs the chat's get_context");
+    assert!(context.status.success(), "get_context exited whole");
+    assert_eq!(
+        String::from_utf8_lossy(&context.stdout),
+        "--- 1 ---\nround one\n--- 2 ---\nthe reply one\n--- 3 ---\nround two\n--- 4 ---\nthe reply two\n"
+    );
+
+    // what the LLM received from servyi: two asks, each ONE user
+    // message — no system message — the first the context at round
+    // one, the second the whole context at round two, its own earlier
+    // reply included
+    let recorded = std::fs::read_to_string(dir.path().join("llm.log"))
+        .expect("the LLM's record is in the mount");
+    let asked: Vec<&str> = recorded.lines().collect();
+    assert_eq!(asked.len(), 2, "the asks, in order: {recorded}");
+    let first = asked_body(asked[0]);
+    assert_eq!(
+        first["messages"],
+        serde_json::json!([{ "role": "user", "content": "round one" }]),
+        "{first}"
+    );
+    assert_eq!(first["model"], "the-model", "{first}");
+    let second = asked_body(asked[1]);
+    assert_eq!(
+        second["messages"],
+        serde_json::json!([{
+            "role": "user",
+            "content": "round one\nthe reply one\nround two"
+        }]),
+        "{second}"
+    );
+
+    // the server's log, read from the mount: the default bind, an LLM
+    // held from the start
+    let log = std::fs::read_to_string(dir.path().join("server.log")).expect("the server's log");
+    assert!(
+        log.contains(&format!("serving on 0.0.0.0:{DEFAULT_PORT}")),
+        "{log}"
     );
 
     let _stop = Command::new("docker")
