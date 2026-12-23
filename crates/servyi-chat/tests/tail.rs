@@ -3,9 +3,9 @@
 #![allow(unknown_lints)] // plain clippy does not know the driver's lints
 #![allow(inline_literal)]
 
-//! The chat's tests: the tail over a real server — the message sent,
-//! then every message of the root's context printed as it appears,
-//! each once.
+//! The chat's tests: the background over a real server — `get_context`
+//! periodically, all received messages enumerated, the unseen ones
+//! printed, each once.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -18,7 +18,8 @@ fn ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
-/// One poll's unseen messages, tracked against what is printed.
+/// One `get_context` answer's unseen messages, tracked against what
+/// is printed.
 fn unseen(printed: &mut HashSet<String>, seen: Vec<Seen>) -> Vec<(String, String)> {
     seen.into_iter()
         .filter(|one| printed.insert(one.id.clone()))
@@ -27,7 +28,7 @@ fn unseen(printed: &mut HashSet<String>, seen: Vec<Seen>) -> Vec<(String, String
 }
 
 #[test]
-fn the_tail_prints_each_message_once_as_it_appears() {
+fn the_background_prints_each_message_once_as_it_appears() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let agent = dir.path().join("agent");
     let bound = serve(ip(), 0, &agent, None).expect("the server binds");

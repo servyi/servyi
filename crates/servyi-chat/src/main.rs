@@ -1,9 +1,9 @@
 //! The `servyi-chat` client: connects to the `servyi` server and
-//! has `send` — a message to the root subagent (ctxid 0), then
-//! the tail of its context: every message printed as it appears, the
-//! printed ones tracked so each prints once (design 2.11) — and
-//! `get-context` — the whole context printed once, and exit, its
-//! name clap's own spelling (ruled 2026-12-23).
+//! has `send` — a message to the root subagent (ctxid 0), with the
+//! background behind it: `get_context` once a second, all received
+//! messages enumerated, the unseen ones printed (design 2.11, ruled
+//! 2026-12-23) — and `get-context` — the whole context printed once,
+//! and exit, its name clap's own spelling.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -52,8 +52,8 @@ enum Command {
 fn main() {
     let arguments = Arguments::parse();
     let failed = match arguments.command {
-        Command::Send { message } => send_then_tail(arguments.ip, arguments.port, &message).err(),
-        Command::GetContext => get_context(arguments.ip, arguments.port).err(),
+        Command::Send { message } => send_and_watch(arguments.ip, arguments.port, &message).err(),
+        Command::GetContext => print_context(arguments.ip, arguments.port).err(),
     };
     if let Some(failed) = failed {
         eprintln!("{failed}");
@@ -61,29 +61,41 @@ fn main() {
     }
 }
 
-/// The whole context, printed once: one connection, one poll, every
-/// message in the context's order — the record of what the chat
-/// received from the server.
-fn get_context(ip: IpAddr, port: u16) -> Result<(), String> {
-    let mut conn = TcpConnection::connect(ip, port)?;
-    for Seen { id, text } in run_poll(&mut conn)? {
+/// The `get_context` command: the root's whole context, as the server
+/// answered it, printed once — every message, in the context's order.
+fn print_context(ip: IpAddr, port: u16) -> Result<(), String> {
+    for Seen { id, text } in get_context(ip, port)? {
         print_message(&id, &text);
     }
     Ok(())
 }
 
-/// One `send` and then the tail: the message to the root subagent, and
-/// every message of its context printed as it appears — each tracked,
-/// so each prints once. Returns when the connection the tail rides
-/// fails; between the polls the tail sleeps.
-fn send_then_tail(ip: IpAddr, port: u16, message: &str) -> Result<(), String> {
+/// One `get_context`: a connection, the poll, the messages the server
+/// answered — the root's whole context.
+fn get_context(ip: IpAddr, port: u16) -> Result<Vec<Seen>, String> {
+    let mut conn = TcpConnection::connect(ip, port)?;
+    run_poll(&mut conn)
+}
+
+/// The send, then the background: the message goes out, and the chat
+/// keeps running, `get_context` periodically in the background, every
+/// received message enumerated, the unseen ones printed (ruled
+/// 2026-12-23). Returns when a `get_context` fails; between them it
+/// sleeps.
+fn send_and_watch(ip: IpAddr, port: u16, message: &str) -> Result<(), String> {
     let mut conn = TcpConnection::connect(ip, port)?;
     run_send(&mut conn, message)?;
+    watch(ip, port)
+}
+
+/// The background: `get_context` once a second, all the received
+/// messages enumerated, the unseen ones printed — each tracked, so
+/// each prints once.
+fn watch(ip: IpAddr, port: u16) -> Result<(), String> {
     let mut printed = HashSet::new();
     loop {
         // one command per connection, as the framework serves it
-        let mut conn = TcpConnection::connect(ip, port)?;
-        for Seen { id, text } in run_poll(&mut conn)? {
+        for Seen { id, text } in get_context(ip, port)? {
             if printed.insert(id.clone()) {
                 print_message(&id, &text);
             }
