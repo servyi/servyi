@@ -237,9 +237,11 @@ fn the_llm_is_held_whole_and_validated_at_the_start() {
 }
 
 /// How long the endpoint waits for an ask that may not come: a fault
-/// that suppresses the asks (the LLM never held) must leave the
+/// that suppresses the asks (the LLM never held) must not leave the
 /// answerer wedged in accept for ever — it gives up, and the join
-/// behind it returns.
+/// behind it returns. The loop test exercises this under the fault
+/// that drops the LLM: its asks-assert runs only because the join
+/// came back.
 const NO_ASK: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often the endpoint looks for an ask while it waits.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(5);
@@ -320,17 +322,6 @@ fn asked_body(request: &str) -> serde_json::Value {
         .position(|b| b == b'{')
         .expect("a JSON body");
     serde_json::from_str(&request[start..]).expect("the body is JSON")
-}
-
-#[test]
-fn the_endpoint_gives_up_when_no_ask_comes() {
-    // the wedge this pins: a fault that suppresses the asks (the LLM
-    // never held) would leave the answerer blocked in accept for
-    // ever — the join behind it would never return, the test hung.
-    // The endpoint gives up instead, with the record it has
-    let (_port, answerer) = llm_endpoint(vec!["never asked".to_string()]);
-    let asked = answerer.join().expect("the answerer gives up");
-    assert!(asked.is_empty(), "no ask came, none is recorded: {asked:?}");
 }
 
 #[test]
