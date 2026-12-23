@@ -342,7 +342,10 @@ fn the_llm_loop_answers_the_whole_context_over_rounds() {
         vec!["round one", "the reply one"]
     );
     assert_eq!(seen.len(), 2);
-    assert_ne!(seen[0].0, first_id);
+    // the sent message keeps its id in the poll's order, and the
+    // reply took the next id of its own
+    assert_eq!(seen[0].0, first_id);
+    assert_ne!(seen[1].0, first_id);
     let reply_one = seen[1].0.clone();
 
     // round two: the context the LLM is asked with carries the first
