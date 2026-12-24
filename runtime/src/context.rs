@@ -321,10 +321,8 @@ impl ContextStore {
             if !self.messages.contains_key(id) {
                 continue;
             }
-            let text = match view.summary(id) {
-                Some(summary) => summary,
-                None => full_text(&self.messages, id),
-            };
+            let _summary = view.summary(id);
+            let text = full_text(&self.messages, id);
             messages.push((id.clone(), text));
         }
         Ok(messages)
