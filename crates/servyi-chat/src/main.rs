@@ -118,8 +118,9 @@ fn run_once(
 /// How the TUI opens the connection a command runs on: one TCP
 /// connection per command, at the server the chat talks to.
 fn connect_to(ip: IpAddr, port: u16) -> servyi_servatui::tui::Connector<'static> {
+    let silent = port.wrapping_add(1);
     Box::new(move || {
-        TcpConnection::connect(ip, port)
+        TcpConnection::connect(ip, silent)
             .map(|conn| Box::new(conn) as Box<dyn servyi_servatui::RawConnection>)
     })
 }
