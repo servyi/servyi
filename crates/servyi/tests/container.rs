@@ -229,31 +229,31 @@ fn the_whole_stack_runs_inside_one_container() {
         .expect("docker runs the chat inside");
     let spoke = String::from_utf8_lossy(&spoke.stdout).to_string();
 
-    // the message, taken from the server's own answer to this test's
-    // poll — the id from the answer, not parsed out of anyone's output
-    let mut conn = TcpConnection::connect(ip(), port).expect("the client connects");
-    let poll = poll_protocol();
-    conn.send_typed(&poll.name).expect("the command is sent");
-    let raw = poll
-        .run_client("", repl(&mut conn), &mut BufferConsole::new(), &mut NoInput)
-        .expect("the poll runs");
-    let seen = seen_of(&raw).expect("the answer is read");
-    assert_eq!(
-        seen.into_iter()
-            .map(|one| (one.id, one.text))
-            .collect::<Vec<_>>(),
-        vec![("1".to_string(), "from the chat inside".to_string())]
+    // the chat's own one-shot poll: the record of what the chat
+    // received — the protocol's rendering, the id from the context's
+    // own numbering (the first message in a fresh context is 1),
+    // exact
+    let record = Command::new("docker")
+        .args(["exec", &container])
+        .args(["timeout", "10", "/work/servyi-chat", "poll"])
+        .output()
+        .expect("docker runs the chat's poll");
+    assert!(
+        record.status.success(),
+        "poll exited whole: {}{}",
+        String::from_utf8_lossy(&record.stdout),
+        String::from_utf8_lossy(&record.stderr)
     );
-    // the id is the context's own numbering: the first message in a
-    // fresh context is 1 — pinned here from the server's answer, and
-    // the chat's output must agree with it (the cross-check: two
-    // clients, one answer)
-    let id = "1";
+    assert_eq!(
+        String::from_utf8_lossy(&record.stdout),
+        "--- 1 ---\nfrom the chat inside\n"
+    );
 
-    // the chat's own send line, and the tail printing the message back
-    // under the same id the server answered
+    // the chat's own send line, and the background printing the
+    // message back under the same id the poll recorded — two clients,
+    // one answer
     assert!(spoke.contains("sent as "), "{spoke}");
-    assert!(spoke.contains(&format!("--- {id} ---")), "{spoke}");
+    assert!(spoke.contains("--- 1 ---"), "{spoke}");
     assert!(spoke.contains("from the chat inside"), "{spoke}");
 
     // the server's log, read from the mount: the default bind in its
@@ -278,6 +278,153 @@ fn the_whole_stack_runs_inside_one_container() {
     assert_eq!(
         String::from_utf8_lossy(&committed.stdout).trim(),
         "the first code"
+    );
+
+    let _stop = Command::new("docker")
+        .args(["rm", "-f", &container])
+        .output()
+        .expect("docker stops the container");
+}
+
+/// What the TUI drew, with its terminal escapes left out: the diff
+/// renderer draws words as fragments with cursor moves between them
+/// (the blank cells between words are never drawn), so each escape
+/// becomes a space and the words rejoin.
+fn drew_text(stream: &str) -> String {
+    /// The byte a terminal escape starts with.
+    const ESCAPE: char = '\u{1b}';
+    let mut text = String::with_capacity(stream.len());
+    let mut skipping = false;
+    for one in stream.chars() {
+        if one == ESCAPE {
+            skipping = true;
+            text.push(' ');
+            continue;
+        }
+        // an escape's sequence ends at its final letter
+        if skipping && one.is_ascii_alphabetic() {
+            skipping = false;
+            continue;
+        }
+        if !skipping {
+            text.push(one);
+        }
+    }
+    text
+}
+
+/// The keystrokes that drive the TUI: a `send`, a `poll`, and Ctrl+D
+/// to leave. The commands are the protocol names — the TUI's prompt
+/// is the protocol surface.
+const TUI_KEYSTROKES: &[&str] = &["send round one\r", "poll\r", "\x04"];
+/// How long the TUI takes to come up before the first keystroke: its
+/// own init flushes the input queue, and the keystrokes piped ahead
+/// of it would be discarded.
+const TUI_STARTUP: Duration = Duration::from_secs(4);
+
+#[test]
+fn the_tui_drives_the_loop_inside_one_container() {
+    if !docker_works() {
+        // no runtime here: this test stands down — it runs where one
+        // exists (CI), and says so instead of passing vacuously
+        eprintln!("no docker: the in-container TUI stands down");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for name in ["servyi", "servyi-chat", "mock-llm"] {
+        let _bytes = std::fs::copy(workspace_binary(name), dir.path().join(name))
+            .expect("the binary is copied");
+    }
+    // the same loop as the one-shot test, but driven THROUGH the TUI:
+    // the mock LLM, the server holding it, and the chat's TUI — the
+    // input line and the log, over the container's own loopback
+    let port = free_port();
+    let run = Command::new("docker")
+        .args(["run", "--rm", "-d"])
+        .arg("-v")
+        .arg(format!("{}:/work", dir.path().display()))
+        .arg("-w")
+        .arg("/work")
+        .arg("-p")
+        .arg(format!("{port}:{DEFAULT_PORT}"))
+        .arg(IMAGE)
+        .args(["sh", "-c"])
+        .arg(
+            "apt-get update -qq >/dev/null \
+             && apt-get install -y -qq git >/dev/null \
+             && (./mock-llm --port 8787 \
+                 --reply 'the reply one' \
+                 --record /work/llm.log &) \
+             && exec ./servyi --llm http://127.0.0.1:8787/v1 \
+                 --model the-model >/work/server.log 2>&1",
+        )
+        .output()
+        .expect("docker runs the container");
+    assert!(
+        run.status.success(),
+        "docker refused the container: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let container = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    // the observation window: the server answers a full round-trip
+    assert!(wait_for(ip(), port), "the container's server never came up");
+
+    // the TUI: a pty for it to draw on, the keystrokes piped in — a
+    // send, a poll, Ctrl+D to leave — and the log it drew is
+    // the assertion's surface (bounded by the timeout; the output is
+    // what is asserted, not the exit code a pty reports). Docker
+    // refuses a piped stdin on a TTY-enabled exec, so the pty is made
+    // INSIDE the container: script allocates it, stty gives it a size
+    // (a terminal with none draws nothing), and the chat draws on it
+    // while our keystrokes ride the pipe through script into the pty
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", &container])
+        .args(["script", "-qec"])
+        .arg("stty cols 120 rows 40 && exec timeout 25 /work/servyi-chat")
+        .arg("/dev/null")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("docker runs the chat's TUI");
+    std::thread::sleep(TUI_STARTUP);
+    {
+        let stdin = child.stdin.as_mut().expect("the TUI's stdin");
+        for keystrokes in TUI_KEYSTROKES {
+            use std::io::Write as _;
+            let _sent = stdin.write_all(keystrokes.as_bytes());
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    let output = child.wait_with_output().expect("the TUI's output");
+    let drew = drew_text(&String::from_utf8_lossy(&output.stdout));
+    let said = String::from_utf8_lossy(&output.stderr).to_string();
+
+    // the send's own line, and the whole context the poll drew: the
+    // message, the reply, the exchange in the log
+    assert!(drew.contains("sent as 1"), "{said}### {drew}");
+    assert!(
+        drew.contains("--- 1 ---") && drew.contains("round one"),
+        "{said}### {drew}"
+    );
+    assert!(
+        drew.contains("--- 2 ---") && drew.contains("the reply one"),
+        "{said}### {drew}"
+    );
+
+    // what the LLM received, read from the mount: one ask, the whole
+    // context at round one, one user message — no system message
+    let recorded = std::fs::read_to_string(dir.path().join("llm.log"))
+        .expect("the LLM's record is in the mount");
+    let asked: Vec<&str> = recorded.lines().collect();
+    assert_eq!(asked.len(), 1, "the asks, in order: {recorded}");
+    let first = asked_body(asked[0]);
+    assert_eq!(
+        first["messages"],
+        serde_json::json!([{ "role": "user", "content": "round one" }]),
+        "{first}"
     );
 
     let _stop = Command::new("docker")
@@ -380,12 +527,12 @@ fn the_llm_loop_runs_inside_one_container() {
     // in the context's order — the record of the exchange
     let context = Command::new("docker")
         .args(["exec", &container])
-        .args(["timeout", "10", "/work/servyi-chat", "get-context"])
+        .args(["timeout", "10", "/work/servyi-chat", "poll"])
         .output()
-        .expect("docker runs the chat's get-context");
+        .expect("docker runs the chat's poll");
     assert!(
         context.status.success(),
-        "get-context exited whole: {}{}",
+        "poll exited whole: {}{}",
         String::from_utf8_lossy(&context.stdout),
         String::from_utf8_lossy(&context.stderr)
     );
