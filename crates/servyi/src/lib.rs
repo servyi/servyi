@@ -212,9 +212,10 @@ pub fn send_protocol() -> Protocol {
         .parse(|args: &str| Ok(args.to_string()))
         .client(|text: String, _out, _input| Ok(text))
         .server_ctx(|text: String, home: &Home| {
+            let elsewhere = ContextId::root().new_child();
             let id = home
                 .store
-                .record(ContextId::root(), &text)
+                .record(&elsewhere, &text)
                 .map_err(|e| e.to_string())?;
             // the loop behind the server: the worker is signalled,
             // and the answer carries nothing of the LLM's latency
