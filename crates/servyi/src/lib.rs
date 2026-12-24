@@ -398,7 +398,8 @@ pub fn serve(
     store
         .register(ContextId::root())
         .map_err(|e| format!("the root could not be registered: {e}"))?;
-    let listener = TcpListener::bind((ip, port)).map_err(|e| e.to_string())?;
+    let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let listener = TcpListener::bind((loopback, port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     let llm = llm
         .map(servyi_runtime::llm::Chat::new)
