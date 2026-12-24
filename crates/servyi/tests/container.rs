@@ -26,6 +26,9 @@ fn ip() -> IpAddr {
 /// How long the container may take to come up: the image, the package
 /// install, the server's start.
 const CONTAINER_START: Duration = Duration::from_secs(240);
+/// How long the worker's replies may take to join the context the
+/// polls read: the sends answer at once, the asks run behind them.
+const CONTEXT_COMES_TOGETHER: Duration = Duration::from_secs(10);
 
 /// The image the container runs: debian, with git installed for the
 /// startup's repository.
@@ -524,22 +527,30 @@ fn the_llm_loop_runs_inside_one_container() {
     assert!(round_two.contains("sent as 3"), "{round_two}");
 
     // what servyi-chat received from servyi: the whole context, once,
-    // in the context's order — the record of the exchange
-    let context = Command::new("docker")
-        .args(["exec", &container])
-        .args(["timeout", "10", "/work/servyi-chat", "poll"])
-        .output()
-        .expect("docker runs the chat's poll");
-    assert!(
-        context.status.success(),
-        "poll exited whole: {}{}",
-        String::from_utf8_lossy(&context.stdout),
-        String::from_utf8_lossy(&context.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&context.stdout),
-        "--- 1 ---\nround one\n--- 2 ---\nthe reply one\n--- 3 ---\nround two\n--- 4 ---\nthe reply two\n"
-    );
+    // in the context's order — the record of the exchange. The send
+    // answers at once now (issue #43) and the worker's reply lands
+    // behind it, so the poll is retried until the exchange is whole,
+    // bounded
+    let whole = "--- 1 ---\nround one\n--- 2 ---\nthe reply one\n--- 3 ---\nround two\n--- 4 ---\nthe reply two\n";
+    let deadline = Instant::now() + CONTEXT_COMES_TOGETHER;
+    let context = loop {
+        let context = Command::new("docker")
+            .args(["exec", &container])
+            .args(["timeout", "10", "/work/servyi-chat", "poll"])
+            .output()
+            .expect("docker runs the chat's poll");
+        assert!(
+            context.status.success(),
+            "poll exited whole: {}{}",
+            String::from_utf8_lossy(&context.stdout),
+            String::from_utf8_lossy(&context.stderr)
+        );
+        if String::from_utf8_lossy(&context.stdout) == whole || Instant::now() > deadline {
+            break context;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(String::from_utf8_lossy(&context.stdout), whole);
 
     // what the LLM received from servyi: two asks, each ONE user
     // message — no system message — the first the context at round

@@ -106,16 +106,81 @@ pub struct Bound {
     pub agent: PathBuf,
 }
 
-/// The server's own: the store of the agent the protocols serve, and
-/// the LLM it will ask.
+/// The server's own: the store of the agent the protocols serve, the
+/// LLM it asks, and the loop's worker.
 pub struct Home {
     /// The store, shared by every connection's steps.
     pub store: Arc<ContextStore>,
-    /// The LLM the loop will ask — servex, held from the start
+    /// The LLM the loop asks — servex, held from the start
     /// (2.11): built and validated at startup, or absent where the
     /// flags are. No key, ever: the client takes an address and
     /// nothing else.
     pub llm: Option<Arc<servyi_runtime::llm::Chat>>,
+    /// The loop's worker (issue #43): signalled by every message that
+    /// lands, asking the whole context and recording the reply.
+    pub loop_: Arc<Ask>,
+}
+
+/// The loop's worker: a message has arrived and not been answered
+/// yet. The send signals [`Ask::arrive`]; the worker — one thread of
+/// the server, for its whole life — waits for the signal, asks the
+/// whole context, and records the reply into the same context; a
+/// message arriving mid-ask signals again, and the next ask carries
+/// it (the whole context, the reply included).
+pub struct Ask {
+    arrived: std::sync::Mutex<bool>,
+    woken: std::sync::Condvar,
+}
+
+impl Ask {
+    /// A worker that has not been signalled yet.
+    fn new() -> Self {
+        Ask {
+            arrived: std::sync::Mutex::new(false),
+            woken: std::sync::Condvar::new(),
+        }
+    }
+
+    /// A message landed: the worker will ask.
+    fn arrive(&self) {
+        let mut arrived = self
+            .arrived
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *arrived = true;
+        self.woken.notify_one();
+    }
+
+    /// Wait for a message to answer. `false` when the server is done
+    /// and the worker should leave.
+    fn wait(&self) -> bool {
+        let mut arrived = self
+            .arrived
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*arrived {
+            arrived = self
+                .woken
+                .wait(arrived)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *arrived = false;
+        true
+    }
+
+    /// Run the worker for the server's whole life: every signal asks
+    /// the whole context once and records the reply.
+    fn serve(&self, store: &ContextStore, llm: &servyi_runtime::llm::Chat) {
+        while self.wait() {
+            let Ok(context) = whole_context_of(store) else {
+                continue;
+            };
+            let Ok(reply) = llm.ask(&context) else {
+                continue;
+            };
+            let _replied = store.record(ContextId::root(), &reply);
+        }
+    }
 }
 
 /// The message `send` answers with: the id the message took.
@@ -136,10 +201,12 @@ pub struct Seen {
 }
 
 /// The `send` protocol: the text is recorded into the root subagent's
-/// context, and the server answers with the id the message took.
-/// Where an LLM is held, the message that just landed is not the last
-/// word: the whole context is asked — the reply recorded into the
-/// same context, where a tail finds it.
+/// context, and the server answers with the id the message taken —
+/// **at once** (issue #43, ruled 2026-12-24): the send never waits
+/// for the LLM. Where one is held, the message that just landed
+/// signals the loop's worker, which asks the whole context and
+/// records the reply into the same context — where a tail, or a
+/// `get-context`, finds it.
 pub fn send_protocol() -> Protocol {
     servyi_servatui::Plugin::new(SEND_COMMAND, SEND_HELP)
         .parse(|args: &str| Ok(args.to_string()))
@@ -149,18 +216,9 @@ pub fn send_protocol() -> Protocol {
                 .store
                 .record(ContextId::root(), &text)
                 .map_err(|e| e.to_string())?;
-            // the loop behind the server (ruled 2026-12-23): the ask
-            // happens in the send's own handler — its answer carries
-            // the loop's completion, and the reply is in the context
-            // before the id is answered
-            if let Some(llm) = &home.llm {
-                let context = whole_context(home)?;
-                let reply = llm.ask(&context)?;
-                let _replied = home
-                    .store
-                    .record(ContextId::root(), &reply)
-                    .map_err(|e| e.to_string())?;
-            }
+            // the loop behind the server: the worker is signalled,
+            // and the answer carries nothing of the LLM's latency
+            home.loop_.arrive();
             Ok(Sent { id })
         })
         .client(|sent: Sent, out, _input| {
@@ -176,9 +234,8 @@ pub fn send_protocol() -> Protocol {
 /// The whole context, as the LLM is asked with it (ruled 2026-12-23):
 /// every message's text, in the context's order, as one user message
 /// — no system message, nothing else in the ask.
-fn whole_context(home: &Home) -> Result<String, String> {
-    let messages = home
-        .store
+fn whole_context_of(store: &ContextStore) -> Result<String, String> {
+    let messages = store
         .messages_of(&ContextId::root().to_string())
         .map_err(|e| e.to_string())?;
     Ok(messages
@@ -406,7 +463,24 @@ pub fn serve(
         .map_err(|failed| format!("the LLM could not be held: {failed}"))?
         .map(Arc::new);
     let protocols = Arc::new(protocols());
-    let home = Arc::new(Home { store, llm });
+    let ask = Arc::new(Ask::new());
+    // the loop's worker (issue #43): one thread for the server's
+    // whole life, signalled by every message that lands — the send
+    // answers at once, the LLM's latency never holds a command line
+    if let Some(llm) = &llm {
+        let worker_store = Arc::clone(&store);
+        let worker_llm = Arc::clone(llm);
+        let worker_ask = Arc::clone(&ask);
+        let worker = std::thread::spawn(move || worker_ask.serve(&worker_store, &worker_llm));
+        // the worker's handle joins nothing: the loop serves for the
+        // process's life
+        std::mem::forget(worker);
+    }
+    let home = Arc::new(Home {
+        store,
+        llm,
+        loop_: ask,
+    });
     let agent = agent.to_path_buf();
     let server = std::thread::spawn(move || {
         for stream in listener.incoming() {
