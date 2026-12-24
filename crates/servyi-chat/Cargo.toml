@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 servyi = { path = "../servyi" }
-servyi-servatui = { git = "https://github.com/servyi/servatui.git", rev = "a971caf", default-features = false }
+servyi-servatui = { git = "https://github.com/servyi/servatui.git", rev = "582321f", default-features = false, features = ["tui"] }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

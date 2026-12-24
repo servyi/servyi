@@ -49,14 +49,16 @@ const FIRST_CODE: &str = "the first code";
 const PLACEHOLDER_CODE: &str =
     "// servyi: the agent's code. The default state machine lands with #22.\nvar TRANSITIONS = {};\n";
 
-/// The `send` command's name.
-const SEND_COMMAND: &str = "send";
+/// The `send` command's wire name.
+pub const SEND_COMMAND: &str = "send";
 /// The `send` command's help line.
 const SEND_HELP: &str = "Send a message to the root subagent";
-/// The `poll` command's name.
-const POLL_COMMAND: &str = "poll";
+/// The `poll` command's wire name.
+pub const POLL_COMMAND: &str = "poll";
 /// The `poll` command's help line.
 const POLL_HELP: &str = "The root subagent's messages";
+/// The `send` pattern's id for the message it carries.
+const SEND_ARG: &str = "message";
 /// git's word for the repository to work in.
 const GIT_IN: &str = "-C";
 /// The name of a git repository's own directory.
@@ -166,6 +168,9 @@ pub fn send_protocol() -> Protocol {
             Ok(())
         })
         .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
+        // the pattern the CLI tree and the TUI's help both read: one
+        // message, required
+        .clap_arg(clap::Arg::new(SEND_ARG).required(true))
 }
 
 /// The whole context, as the LLM is asked with it (ruled 2026-12-23):
@@ -204,7 +209,16 @@ pub fn poll_protocol() -> Protocol {
                 .map(|(id, text)| Seen { id, text })
                 .collect::<Vec<_>>())
         })
-        .client(|seen: Vec<Seen>, _out, _input| Ok(seen))
+        .client(|seen: Vec<Seen>, out, _input| {
+            // the answer rendered where a client shows it: the TUI's
+            // log, or a one-shot's console — the blocks the context
+            // renders, one per message
+            for one in &seen {
+                out.print_line(&format!("--- {} ---", one.id));
+                out.print_line(&one.text);
+            }
+            Ok(seen)
+        })
         .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
 }
 

@@ -1,16 +1,19 @@
-//! The `servyi-chat` client: connects to the `servyi` server and
-//! has `send` — a message to the root subagent (ctxid 0), with the
-//! background behind it: `get_context` once a second, all received
-//! messages enumerated, the unseen ones printed (design 2.11, ruled
-//! 2026-12-23) — and `get-context` — the whole context printed once,
-//! and exit, its name clap's own spelling.
+//! The `servyi-chat` client: connects to the `servyi` server. The
+//! command surface is ONE surface — the protocols': the framework's
+//! clap tree builds the CLI from them (`send <message>`, `poll`),
+//! the TUI's prompt carries the same names, and no command at all
+//! enters the TUI — the log, the input line, the scrollbar, over
+//! the framework's connection-generic TUI (servatui #11, ruled
+//! 2026-12-24). The `send` command keeps its background: `poll` once
+//! a second, all received messages enumerated, the unseen ones
+//! printed (design 2.11, ruled 2026-12-23).
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use clap::Parser;
+use clap::Arg;
 use servyi::Seen;
-use servyi::{poll_protocol, seen_of, send_protocol, TcpConnection, CHAT_IP, DEFAULT_PORT};
+use servyi::{poll_protocol, protocols, seen_of, TcpConnection, CHAT_IP, SEND_COMMAND};
 use servyi_servatui::{BufferConsole, NoInput, TypedConnection as _};
 
 /// The poll command's argument: none.
@@ -21,47 +24,52 @@ const EXIT_FAILURE: i32 = 1;
 /// How often the tail polls the context: one second.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The chat: `--ip` to find the server, `send` to talk to the root.
-#[derive(Parser)]
-#[command(name = "servyi-chat", about = "Talk to a servyi agent")]
-struct Arguments {
-    /// The address the server listens on; the default is the loopback,
-    /// where the server the chat talks to runs beside it.
-    #[arg(long, default_value = CHAT_IP)]
-    ip: IpAddr,
-    /// The port the server listens on.
-    #[arg(long, default_value_t = DEFAULT_PORT)]
-    port: u16,
-    /// The subcommand to run.
-    #[command(subcommand)]
-    command: Command,
-}
-
-/// The one command for now.
-#[derive(clap::Subcommand)]
-enum Command {
-    /// Send a message to the root subagent, then tail its context.
-    Send {
-        /// The message to send.
-        message: String,
-    },
-    /// Print the root subagent's whole context, once, and exit.
-    GetContext,
-}
+/// The chat's own name, as the tree's top command.
+const BINARY_NAME: &str = "servyi-chat";
+/// The chat's one-line about.
+const ABOUT: &str = "Talk to a servyi agent";
+/// The chat's option for the server's address.
+const IP_ARG: &str = "ip";
+/// The chat's option for the server's port.
+const PORT_ARG: &str = "port";
+/// The port option's default, as clap holds defaults — the same
+/// number DEFAULT_PORT names, spelled for the option's raw string.
+const DEFAULT_PORT_STR: &str = "7331";
 
 fn main() {
-    let arguments = Arguments::parse();
-    let failed = match arguments.command {
-        // the send command's two steps, stated here: the message out
-        // on one connection, then the background — `get_context`
-        // periodically, the unseen messages printed
-        Command::Send { message } => (|| {
-            let mut conn = TcpConnection::connect(arguments.ip, arguments.port)?;
-            run_send(&mut conn, &message)?;
-            watch(arguments.ip, arguments.port)
-        })()
-        .err(),
-        Command::GetContext => print_context(arguments.ip, arguments.port).err(),
+    let protocols = protocols();
+    // the one command surface: the framework's tree over the
+    // protocols, the chat's own options at the top
+    let tree = servyi_servatui::cli::clap_tree(chat_options(), &protocols);
+    let matches = tree.get_matches();
+    let ip = *matches
+        .get_one::<IpAddr>(IP_ARG)
+        .expect("the tree's default stands");
+    let port = *matches
+        .get_one::<u16>(PORT_ARG)
+        .expect("the tree's default stands");
+    let failed = match matches.subcommand() {
+        // no command: the TUI
+        None => {
+            servyi_servatui::tui::run_tui_with_connector(connect_to(ip, port), &protocols).err()
+        }
+        // a protocol command: run it once, its own rendering on the
+        // console — and the send keeps its background behind it
+        Some((name, sub)) => {
+            let protocol = protocols
+                .iter()
+                .find(|p| p.name == name)
+                .expect("the tree only offers the protocols");
+            let args = servyi_servatui::cli::args_string(&protocol.clap_args, sub);
+            (|| {
+                run_once(protocol, &args, ip, port)?;
+                if name == SEND_COMMAND {
+                    watch(ip, port)?;
+                }
+                Ok(())
+            })()
+            .err()
+        }
     };
     if let Some(failed) = failed {
         eprintln!("{failed}");
@@ -69,13 +77,51 @@ fn main() {
     }
 }
 
-/// The `get_context` command: the root's whole context, as the server
-/// answered it, printed once — every message, in the context's order.
-fn print_context(ip: IpAddr, port: u16) -> Result<(), String> {
-    for Seen { id, text } in get_context(ip, port)? {
-        print_message(&id, &text);
+/// The chat's own options: the server's address and port, the
+/// address the loopback by default — where the server the chat talks
+/// to runs beside it.
+fn chat_options() -> clap::Command {
+    clap::Command::new(BINARY_NAME)
+        .about(ABOUT)
+        .arg(
+            Arg::new(IP_ARG)
+                .long(IP_ARG)
+                .default_value(CHAT_IP)
+                .value_parser(clap::value_parser!(IpAddr)),
+        )
+        .arg(
+            Arg::new(PORT_ARG)
+                .long(PORT_ARG)
+                .default_value(DEFAULT_PORT_STR)
+                .value_parser(clap::value_parser!(u16)),
+        )
+}
+
+/// Run one protocol command once: the message out on one connection,
+/// the answer's rendering on the console.
+fn run_once(
+    protocol: &servyi_servatui::Protocol,
+    args: &str,
+    ip: IpAddr,
+    port: u16,
+) -> Result<(), String> {
+    let mut conn = TcpConnection::connect(ip, port)?;
+    conn.send_typed(&protocol.name)?;
+    let mut console = BufferConsole::new();
+    let _raw = protocol.run_client(args, &mut conn, &mut console, &mut NoInput)?;
+    for line in console.lines {
+        println!("{line}");
     }
     Ok(())
+}
+
+/// How the TUI opens the connection a command runs on: one TCP
+/// connection per command, at the server the chat talks to.
+fn connect_to(ip: IpAddr, port: u16) -> servyi_servatui::tui::Connector<'static> {
+    Box::new(move || {
+        TcpConnection::connect(ip, port)
+            .map(|conn| Box::new(conn) as Box<dyn servyi_servatui::RawConnection>)
+    })
 }
 
 /// One `get_context`: a connection, the poll, the messages the server
@@ -100,19 +146,6 @@ fn watch(ip: IpAddr, port: u16) -> Result<(), String> {
         }
         std::thread::sleep(POLL_INTERVAL);
     }
-}
-
-/// Run the `send` protocol once: the message to the root, the id it
-/// taken printed by the protocol's own client step.
-fn run_send(conn: &mut TcpConnection, message: &str) -> Result<(), String> {
-    let protocol = send_protocol();
-    conn.send_typed(&protocol.name)?;
-    let mut console = BufferConsole::new();
-    let _raw = protocol.run_client(message, conn, &mut console, &mut NoInput)?;
-    for line in console.lines {
-        println!("{line}");
-    }
-    Ok(())
 }
 
 /// Run the `poll` protocol once: the root's messages, as the server

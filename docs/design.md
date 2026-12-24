@@ -129,6 +129,8 @@ one of its variants there; see M11.
 | M52 | **The chat's commands take clap's default spelling (ruled 2026-12-23: "You should use clap's default, so get-context is fine").** The M51 round had forced the subcommand's name to the underscored `get_context` — the ruling's own words, taken as a wire contract; the maintainer's word is that the tool's own spelling wins: the variant carries no name override, the command is `get-context`, the container test asks for it that way. | `crates/servyi-chat/src/main.rs` — the variant, nameless as derived |
 | M53 | **The chat has no "tail" of its own (ruled 2026-12-23: "Why do you have `send_then_tail`? … the chat should in the background periodically get_context, enumerate over all received messages, and print the unseen ones").** The M47 round had shaped the send as *send then tail* — a concept of its own beside `poll`. The ruling unifies: `send` sends; the background is `get_context` periodically — all received messages enumerated, the unseen printed — and the `get-context` command is the same `get_context`, once, printed whole. `send_then_tail` is dissolved into `send_and_watch` (the send, then `watch`) and `get_context` (one connection, one poll, the messages) shared by the command and the background. | `crates/servyi-chat/src/main.rs` — the restructure |
 | M54 | **No compound where none is needed (ruled 2026-12-23: "What is send_and_watch?").** The M53 restructure had replaced one invented compound (`send_then_tail`) with another (`send_and_watch`) — the send command's run, named as if a concept. Flattened: the `send` arm states its two steps itself — one connection, the send, then `watch` (the background) — and the concepts left are the ones the ruling names: `send`, `get_context`, and the background. | `crates/servyi-chat/src/main.rs` — the flattened arm |
+| M55 | **No command is the TUI (ruled 2026-12-24: "why does servyi-chat not go into TUI mode if I pass no command?" — a missing servatui feature, ruled upstream).** Three gaps, all real: the chat's crate built servatui with the `tui` feature off; the framework's TUI was a socket path's (`BuiltinTui` held `&Path`, one Unix connection per command) so an embedder speaking TCP could not use it at all; clap required the subcommand. The feature landed **upstream first** (servatui #11, `582321f2`): the TUI holds a **connector** — a closure opening one connection per command on whatever transport the embedder speaks — the path is sugar, `run_tui_with_connector` the public entry, pinned by the framework's own test (a command through a TCP connector against a real served protocol). The chat then consumes it: the rev bumped, the `tui` feature on, `command: Option<Command>` — no command enters `run_tui_with_connector` with the chat's TCP `connect_to`, the log/input/scrollbar carrying every protocol command at the prompt, Ctrl+D to leave. The e2e (`the_tui_drives_the_loop_inside_one_container`): the TUI drives the WHOLE loop in the container — keystrokes piped through a pty (`send round one`, `poll`, Ctrl+D), the log it drew asserted to carry the send's line and the reply, and the LLM's record read from the mount. The round's container findings, each caught by CI: docker refuses a piped stdin on a TTY-enabled exec, so the pty is made inside (`script` allocates it, `stty` sizes it — a sizeless terminal draws nothing); the TUI's init flushes the input queue, so the keystrokes wait for it (4s); the TUI's commands are the protocol names, so the `poll` protocol now renders its blocks in its client step — both surfaces, the TUI's log and the one-shot's console, print the same lines; and the chat binary built on the runner's glibc 2.39 runs on bookworm's 2.36 only because the missing symbol is weak — noted, a hard reference someday will break the container tier. | `crates/servyi-chat/src/main.rs` — the TUI entry; `crates/servyi/src/lib.rs` — the poll protocol's rendering; `crates/servyi/tests/container.rs` — the pty-driven e2e |
+| M56 | **The command surface is one surface — the protocols' (ruled 2026-12-24: "Are you still using clap subcommand? Or it is not possible" — after the negative-control gate rejected the split twice).** The M51–M54 rounds had hand-rolled the chat's clap enum (`send`, `get-context`) beside the protocols (`send`, `poll`) — two names for one command, and the split showed: the gate's self-control check refused a PR whose production changes sat under existing tests' spans. The unification servatui already carried: the framework's `clap_tree` builds the CLI from the protocols' own clap patterns (`send <message>`, `poll` — the same names the TUI's prompt takes), `args_string` serializes the match to the wire, and the chat's own options (`--ip`, `--port`) ride the top. The hand-rolled enum, `run_send`, `print_context`, and the `get-context` name are gone; `run_once` runs any protocol command once with the protocol's own rendering, the `send` keeps its background (`watch`), and no command is the TUI. | `crates/servyi-chat/src/main.rs` — the tree; `crates/servyi/src/lib.rs` — the patterns and the exported wire names |
 
 **What this means for the design.**
 
@@ -757,15 +759,24 @@ framework's socket connection uses.
   its id and the text the context renders for it (the full text, or a
   summary where the thread sees one), in the context's order.
 
-**`servyi-chat`** takes `--ip` with the same default, and has two
-commands. `send <text>` sends the message to the root subagent — one
-connection, the send — and then the background takes over: **the chat
-keeps running, `get_context` once a second**, all the received
+**`servyi-chat`** takes `--ip` with the same default, and its
+command surface is **one surface — the protocols'** (ruled
+2026-12-24): the framework's `clap_tree` builds the CLI from the
+protocols themselves — `send <message>`, `poll` — the same names the
+TUI's prompt carries, and each protocol renders its answer in its
+own client step, so the one-shot's console and the TUI's log print
+the same lines. **No command at all is the TUI**: the framework's
+connection-generic TUI (servatui's `run_tui_with_connector`, the
+connector seam of its #11) over the chat's own TCP connections — the
+log, the input line, the scrollbar, Ctrl+D to leave. `send <text>`
+sends the message to the root subagent; the chat keeps running, and
+**in the background `poll` runs once a second**: all the received
 messages enumerated, the unseen ones printed — each tracked, so each
 prints once (ruled 2026-12-23; there is no "tail" of its own — the
-background is `get_context`, periodically). `get-context` prints the root's whole context once,
-in the context's order, and exits — the record of what the chat
-received.
+background is `poll`, periodically). `poll` prints the root's whole
+context once, in the context's order, and exits — the record of what
+the chat received. The earlier rounds' `get-context` command is
+superseded: the protocol's own name is the command.
 
 **The container shape** (ruled 2026-12-22): the server runs inside
 the container and the chat outside it — and the default bind of

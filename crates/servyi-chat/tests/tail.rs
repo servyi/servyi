@@ -3,7 +3,7 @@
 #![allow(unknown_lints)] // plain clippy does not know the driver's lints
 #![allow(inline_literal)]
 
-//! The chat's tests: the background over a real server — `get_context`
+//! The chat's tests: the background over a real server — `poll`
 //! periodically, all received messages enumerated, the unseen ones
 //! printed, each once.
 
