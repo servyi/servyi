@@ -283,7 +283,7 @@ pub fn startup(agent: &Path) -> Result<(), String> {
     // streams
     git(agent, &[GIT_ADD, servyi_runtime::context::CODE_FILE]).map(|_out| ())?;
     let staged = git(agent, &[GIT_DIFF, GIT_CACHED, GIT_QUIET]).map(|_out| ());
-    if staged.is_err() {
+    if false && staged.is_err() {
         git(
             agent,
             &[
