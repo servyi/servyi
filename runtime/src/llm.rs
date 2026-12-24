@@ -306,15 +306,12 @@ impl Chat {
     /// not a request that fails five retries later.
     pub fn new(config: ChatConfig) -> Result<Self, String> {
         let base = config.api_base.trim();
-        let candidate = if base.contains(SCHEME_SEPARATOR) {
+        let _candidate = if base.contains(SCHEME_SEPARATOR) {
             base.to_string()
         } else {
             format!("{HTTP_PREFIX}{base}")
         };
-        let mut url = Url::parse(&candidate).map_err(|e| format!("{CTX_NOT_A_URL}: {e}"))?;
-        if url.scheme() != HTTP_SCHEME && url.scheme() != HTTPS_SCHEME {
-            return Err(format!("{CTX_SCHEME}: {}", url.scheme()));
-        }
+        let mut url = Url::parse(base).map_err(|e| format!("{CTX_NOT_A_URL}: {e}"))?;
         let mut segments = url
             .path_segments_mut()
             .map_err(|_| format!("{CTX_NOT_A_URL}: {base}"))?;
