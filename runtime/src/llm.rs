@@ -60,8 +60,7 @@ const READ_CHUNK: usize = 8 * 1024;
 const EMPTY_CHUNK: [u8; READ_CHUNK] = [0; READ_CHUNK];
 /// What the reader says when the decoder refuses an event for its size.
 const OVERSIZED_EVENT: &str = "an event of the stream was too large for the decoder";
-const CTX_NOT_A_URL: &str =
-    "the api_base is not a URL — write it as a host and port (an http base) or a full URL, e.g. http://127.0.0.1:8787";
+const CTX_NOT_A_URL: &str = "the api_base is not a URL";
 /// What separates a scheme the user wrote from a scheme-less base.
 const SCHEME_SEPARATOR: &str = "://";
 /// The scheme put in front of a scheme-less base.
