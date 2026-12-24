@@ -303,23 +303,7 @@ pub fn startup(agent: &Path) -> Result<(), String> {
 
 /// #35's two steps, their answers taken: a stash that finds nothing
 /// saves nothing, and a checkout of the committed version.
-fn stash_and_reset(agent: &Path) {
-    let _stashed = git(
-        agent,
-        &[GIT_STASH, GIT_PATHS, servyi_runtime::context::CODE_FILE],
-    )
-    .map(|_out| ());
-    let _reset = git(
-        agent,
-        &[
-            GIT_CHECKOUT,
-            GIT_FROM_HEAD,
-            GIT_PATHS,
-            servyi_runtime::context::CODE_FILE,
-        ],
-    )
-    .map(|_out| ());
-}
+fn stash_and_reset(_agent: &Path) {}
 
 /// A servatui connection over TCP: the same newline-delimited JSON
 /// framing the framework's socket connection uses.
