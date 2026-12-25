@@ -369,3 +369,57 @@ fn the_client_talks_to_an_llm_service_and_holds_no_key() {
     assert_eq!(asked[0].path, "/v4/chat/completions");
     assert!(asked[0].body.contains("the question"), "{}", asked[0].body);
 }
+
+#[test]
+fn a_scheme_less_base_names_http() {
+    // issue #41, ruled 2026-12-24: `--llm 0.0.0.0:8787` — a base
+    // without a scheme is an http base, `http://` put in front of it,
+    // and the client speaks to it: the ask runs, the reply is read
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let port = listener.local_addr().expect("the address").port();
+    let answerer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("the ask arrives");
+        let _asked = read_request(&mut socket);
+        let answer = format!("{OK}\r\n{SSE_HEADERS}{}", piece("\"it answered\""));
+        let _ = socket.write_all(answer.as_bytes());
+        let _ = socket.shutdown(Shutdown::Both);
+    });
+    let config = ChatConfig::new(&format!("127.0.0.1:{port}"), "the-model");
+    let chat = Chat::new(config).expect("the base is an http base");
+    let replied = chat.ask("anything").expect("the ask runs");
+    assert_eq!(replied, "it answered");
+    answerer.join().expect("the answerer is done");
+}
+
+#[test]
+fn a_localhost_base_is_a_host_not_a_scheme() {
+    // measured: the URL library alone takes `localhost:8787` for a
+    // URL of the SCHEME `localhost` (no host at all) — construction
+    // would pass and the request fail five retries later. The `://`
+    // separator is the mark of a scheme the user wrote; without it,
+    // `localhost:8787` is the host and port of an http base
+    let config = ChatConfig::new("localhost:8787", "the-model");
+    let chat = Chat::new(config).expect("the base is an http base");
+    let said = format!("{chat:?}");
+    assert!(said.contains("scheme: \"http\""), "{said}");
+    assert!(said.contains("Domain(\"localhost\")"), "{said}");
+    assert!(said.contains("8787"), "{said}");
+}
+
+#[test]
+fn a_base_of_another_scheme_is_refused_at_the_start() {
+    // a scheme the client does not speak is a failed start, not a
+    // request that fails five retries later
+    let config = ChatConfig::new("ftp://example.invalid", "the-model");
+    let refused = Chat::new(config).expect_err("the base is refused");
+    assert!(refused.contains("http or https"), "{refused}");
+}
+
+#[test]
+fn a_garbage_base_is_refused_with_the_form_to_write() {
+    // the refusal must say what to write instead of leaving the user
+    // to guess
+    let config = ChatConfig::new("not a url", "the-model");
+    let refused = Chat::new(config).expect_err("the base is refused");
+    assert!(refused.contains("http://"), "{refused}");
+}

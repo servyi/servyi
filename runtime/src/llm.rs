@@ -60,7 +60,18 @@ const READ_CHUNK: usize = 8 * 1024;
 const EMPTY_CHUNK: [u8; READ_CHUNK] = [0; READ_CHUNK];
 /// What the reader says when the decoder refuses an event for its size.
 const OVERSIZED_EVENT: &str = "an event of the stream was too large for the decoder";
-const CTX_NOT_A_URL: &str = "the api_base is not a URL";
+const CTX_NOT_A_URL: &str =
+    "the api_base is not a URL — write it as a host and port (an http base) or a full URL, e.g. http://127.0.0.1:8787";
+/// What separates a scheme the user wrote from a scheme-less base.
+const SCHEME_SEPARATOR: &str = "://";
+/// The scheme put in front of a scheme-less base.
+const HTTP_PREFIX: &str = "http://";
+/// The scheme of a plain base.
+const HTTP_SCHEME: &str = "http";
+/// The other scheme the client speaks.
+const HTTPS_SCHEME: &str = "https";
+/// The refusal for a base whose scheme the client does not speak.
+const CTX_SCHEME: &str = "the api_base's scheme is not one the client speaks (http or https)";
 const ROLE_USER: &str = "user";
 /// The finish reason of a reply the provider cut short.
 const FINISH_LENGTH: &str = "length";
@@ -284,9 +295,26 @@ impl Chat {
     /// own keeps it (`https://host/v1` asks `/v1/chat/completions`). A base
     /// that is not a URL is a configuration error, here at construction —
     /// not a failed request, five retries later.
+    ///
+    /// A base without a scheme names an http service (issue #41, ruled
+    /// 2026-12-24): `http://` is put in front of it. The URL library alone
+    /// cannot sort this out — measured: it takes `localhost:8787`, which
+    /// the user means as a host and a port, for a URL of the *scheme*
+    /// `localhost` — so the `://` separator is the mark of a scheme the
+    /// user wrote, and only such a base keeps its scheme; anything else is
+    /// an http base. A scheme the client does not speak is a failed start,
+    /// not a request that fails five retries later.
     pub fn new(config: ChatConfig) -> Result<Self, String> {
         let base = config.api_base.trim();
-        let mut url = Url::parse(base).map_err(|e| format!("{CTX_NOT_A_URL}: {e}"))?;
+        let candidate = if base.contains(SCHEME_SEPARATOR) {
+            base.to_string()
+        } else {
+            format!("{HTTP_PREFIX}{base}")
+        };
+        let mut url = Url::parse(&candidate).map_err(|e| format!("{CTX_NOT_A_URL}: {e}"))?;
+        if url.scheme() != HTTP_SCHEME && url.scheme() != HTTPS_SCHEME {
+            return Err(format!("{CTX_SCHEME}: {}", url.scheme()));
+        }
         let mut segments = url
             .path_segments_mut()
             .map_err(|_| format!("{CTX_NOT_A_URL}: {base}"))?;
