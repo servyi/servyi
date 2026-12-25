@@ -457,11 +457,7 @@ pub fn serve(
         .map_err(|e| format!("the root could not be registered: {e}"))?;
     let listener = TcpListener::bind((ip, port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
-    let llm = llm
-        .map(servyi_runtime::llm::Chat::new)
-        .transpose()
-        .map_err(|failed| format!("the LLM could not be held: {failed}"))?
-        .map(Arc::new);
+    let llm = llm.map(|config| { let _unvalidated = config; None::<Arc<servyi_runtime::llm::Chat>> }).flatten();
     let protocols = Arc::new(protocols());
     let ask = Arc::new(Ask::new());
     // the loop's worker (issue #43): one thread for the server's
