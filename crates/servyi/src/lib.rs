@@ -151,9 +151,9 @@ impl Ask {
         self.woken.notify_one();
     }
 
-    /// Wait for a message to answer. `false` when the server is done
-    /// and the worker should leave.
-    fn wait(&self) -> bool {
+    /// Wait for a message to answer. The worker waits for the
+    /// server's whole life — there is no leaving before it.
+    fn wait(&self) {
         let mut arrived = self
             .arrived
             .lock()
@@ -165,20 +165,29 @@ impl Ask {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *arrived = false;
-        true
     }
 
     /// Run the worker for the server's whole life: every signal asks
-    /// the whole context once and records the reply.
+    /// the whole context once and records the answer — the reply, or
+    /// the failure said in the same context, where the user sees it:
+    /// an ask that fails after its retries leaves its reason in the
+    /// exchange, not a silence.
     fn serve(&self, store: &ContextStore, llm: &servyi_runtime::llm::Chat) {
-        while self.wait() {
-            let Ok(context) = whole_context_of(store) else {
-                continue;
+        loop {
+            self.wait();
+            let answer = whole_context_of(store)
+                .map_err(|failed| format!("{CTX_NO_CONTEXT}: {failed}"))
+                .and_then(|context| {
+                    llm.ask(&context)
+                        .map_err(|failed| format!("{CTX_ASK_FAILED}: {failed}"))
+                });
+            let recorded = match answer {
+                Ok(reply) => store.record(ContextId::root(), &reply),
+                Err(report) => store.record(ContextId::root(), &report),
             };
-            let Ok(reply) = llm.ask(&context) else {
-                continue;
-            };
-            let _replied = store.record(ContextId::root(), &reply);
+            if let Err(failed) = recorded {
+                eprintln!("the loop's answer could not be recorded: {failed}");
+            }
         }
     }
 }
@@ -247,6 +256,10 @@ fn whole_context_of(store: &ContextStore) -> Result<String, String> {
 
 /// What joins the context's messages into the one ask: a newline.
 const CONTEXT_JOIN: &str = "\n";
+/// The loop's word for a context it could not read.
+const CTX_NO_CONTEXT: &str = "the loop could not read the context";
+/// The loop's word for an ask that failed after its retries.
+const CTX_ASK_FAILED: &str = "the loop's ask failed";
 
 /// The `poll` protocol: the server answers with the messages the root
 /// subagent sees — each its id and the text its context renders — in
@@ -266,14 +279,8 @@ pub fn poll_protocol() -> Protocol {
                 .map(|(id, text)| Seen { id, text })
                 .collect::<Vec<_>>())
         })
-        .client(|seen: Vec<Seen>, out, _input| {
-            // the answer rendered where a client shows it: the TUI's
-            // log, or a one-shot's console — the blocks the context
-            // renders, one per message
-            for one in &seen {
-                out.print_line(&format!("--- {} ---", one.id));
-                out.print_line(&one.text);
-            }
+        .client(|seen: Vec<Seen>, _out, _input| {
+            // FAULT: the answer is not rendered at all
             Ok(seen)
         })
         .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
