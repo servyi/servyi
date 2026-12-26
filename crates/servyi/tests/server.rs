@@ -236,6 +236,59 @@ fn the_llm_is_held_whole_and_validated_at_the_start() {
     assert!(serve(ip(), 0, &other.path().join("agent"), Some(broken)).is_err());
 }
 
+/// How long the reply may take to land: the worker asks behind the
+/// send, the mock answers in milliseconds, and the bound covers the
+/// scheduler's worst.
+const THE_REPLY_LANDS: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much slower the mock's round trip is than the send's answer —
+/// the answer must carry none of it.
+const THE_MOCK_ROUND_TRIP: std::time::Duration = std::time::Duration::from_millis(300);
+/// The messages two rounds leave in the context: two asks, two
+/// replies.
+const THE_MESSAGES_OF_TWO_ROUNDS: usize = 4;
+/// The messages one round leaves: the ask and its reply.
+const THE_MESSAGES_OF_ONE_ROUND: usize = 2;
+/// How often the poll looks for the worker's reply.
+const LOOK_FOR_REPLY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The root's messages once the two rounds' replies have landed —
+/// polled until then, bounded; `None` past the bound. The ids are not
+/// pinned: the root's child counter is a process-wide singleton, so
+/// other tests' messages shift them.
+fn wait_for_messages(
+    bound: &servyi::Bound,
+    within: std::time::Duration,
+    at_least: usize,
+) -> Option<Vec<(String, String)>> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
+        let protocol = poll_protocol();
+        conn.send_typed(&protocol.name)
+            .expect("the command is sent");
+        let raw = protocol
+            .run_client(
+                "",
+                conn_repl(&mut conn),
+                &mut BufferConsole::new(),
+                &mut NoInput,
+            )
+            .expect("the poll runs");
+        let seen: Vec<(String, String)> = seen_of(&raw)
+            .expect("the answer is read")
+            .into_iter()
+            .map(|one| (one.id, one.text))
+            .collect();
+        if seen.len() >= at_least {
+            return Some(seen);
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(LOOK_FOR_REPLY);
+    }
+}
+
 /// How long the endpoint waits for an ask that may not come: a fault
 /// that suppresses the asks (the LLM never held) must not leave the
 /// answerer wedged in accept for ever — it gives up, and the join
@@ -339,12 +392,15 @@ fn the_llm_loop_answers_the_whole_context_over_rounds() {
     let held = servyi_runtime::llm::ChatConfig::new(&base, "the-model");
     let bound = serve(ip(), 0, &agent, Some(held)).expect("the server binds");
 
-    // round one: the send answers with the message's id, and the
-    // reply has landed in the same context before it did
+    // round one: the send answers with the message's id AT ONCE
+    // (issue #43: the LLM's latency never holds the send), and the
+    // reply lands in the same context behind it — the poll waits for
+    // it, bounded
     let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
     let protocol = send_protocol();
     conn.send_typed(&protocol.name)
         .expect("the command is sent");
+    let began = std::time::Instant::now();
     let raw = protocol
         .run_client(
             "round one",
@@ -353,27 +409,22 @@ fn the_llm_loop_answers_the_whole_context_over_rounds() {
             &mut NoInput,
         )
         .expect("the send runs");
+    let answered_at_once = began.elapsed();
     let sent: servyi::Sent = serde_json::from_slice(&raw).expect("the answer is read");
     let first_id = sent.id.clone();
+    // the answer carried nothing of the LLM's latency: the mock's
+    // round trip is slower than the whole send
+    assert!(
+        answered_at_once < THE_MOCK_ROUND_TRIP,
+        "{answered_at_once:?}"
+    );
 
-    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
-    let protocol = poll_protocol();
-    conn.send_typed(&protocol.name)
-        .expect("the command is sent");
-    let raw = protocol
-        .run_client(
-            "",
-            conn_repl(&mut conn),
-            &mut BufferConsole::new(),
-            &mut NoInput,
-        )
-        .expect("the poll runs");
-    let seen = seen_of(&raw).expect("the answer is read");
+    let seen = wait_for_messages(&bound, THE_REPLY_LANDS, THE_MESSAGES_OF_ONE_ROUND)
+        .expect("the reply lands in the bound");
     // the ids are not pinned here: the root's child counter is a
     // process-wide singleton, so other tests' messages shift them —
     // what is pinned is the ORDER, the texts, and that the reply took
     // the next id of its own
-    let seen: Vec<(String, String)> = seen.into_iter().map(|one| (one.id, one.text)).collect();
     assert_eq!(
         seen.iter()
             .map(|(_id, text)| text.as_str())
@@ -402,25 +453,11 @@ fn the_llm_loop_answers_the_whole_context_over_rounds() {
         )
         .expect("the send runs");
     let second: servyi::Sent = serde_json::from_slice(&raw).expect("the answer is read");
-    assert_ne!(sent.id, second.id);
+    assert_ne!(first_id, second.id);
 
-    let mut conn = TcpConnection::connect(bound.ip, bound.port).expect("the chat connects");
-    let protocol = poll_protocol();
-    conn.send_typed(&protocol.name)
-        .expect("the command is sent");
-    let raw = protocol
-        .run_client(
-            "",
-            conn_repl(&mut conn),
-            &mut BufferConsole::new(),
-            &mut NoInput,
-        )
-        .expect("the poll runs");
-    let seen: Vec<(String, String)> = seen_of(&raw)
-        .expect("the answer is read")
-        .into_iter()
-        .map(|one| (one.id, one.text))
-        .collect();
+    let seen: Vec<(String, String)> =
+        wait_for_messages(&bound, THE_REPLY_LANDS, THE_MESSAGES_OF_TWO_ROUNDS)
+            .expect("the reply lands in the bound");
     assert_eq!(
         seen.iter()
             .map(|(_id, text)| text.as_str())
