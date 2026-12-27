@@ -19,7 +19,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use servyi_runtime::context::ContextStore;
 use servyi_runtime::context_id::ContextId;
-use servyi_runtime::llm::Llm as _;
 use servyi_servatui::{Protocol, RawConnection, ServerHandle};
 
 /// The address the server binds when `--ip` says nothing: every
@@ -47,16 +46,16 @@ const FIRST_CODE: &str = "the first code";
 /// runs no engine yet, but the repository holds the code from the
 /// start.
 const PLACEHOLDER_CODE: &str =
-    "// servyi: the agent's code. The default state machine lands with #22.\nvar TRANSITIONS = {};\n";
+    "// servyi: the agent's code (#22, the default — and, for now, the only —\n// state machine). One transition, `wait`: it asks the LLM with the\n// system prompt and returns to `wait` — the ask IS the wait, and each\n// ask collects the whole context, so whatever the chat has recorded\n// rides along automatically. The reply joins the context; its fenced\n// js/ts runs in the execution window; the loop asks again.\nvar SYSTEM = 'You are a subagent with context ID 0 of servyi, a friendly neighbourhood high safety-critical programmable agent for long-horizon tasks. If you make mistakes, please apologize and ask the user not to be angry, because you are only an AT and not actually an intelligent being. This LLM call is from the top agent.\\n\\nAny javascript or typescript code in your response enclosed with ```js or ```ts fences will be executed in a JS VM in the context of your current state, a serializable JS object. This is your code execution window for executing temporary actions. \\n\\nFor permanent actions, you should reprogram yourself and spawn subtasks. Your own code is in agent/code.ts, which you can modify from your code execution window. You can use this to implement concrete state machines based on the concrete prompt. You should use this code to formalize workflows, such as: task completion criteria, enumerating subtasks via deterministic code (rather than using an LLM response with chance to hallucinate), sequences of actions, and instructions about response format. \\n\\nFor example, if the task is to read every file in a project, you could use code to enumerate every file in the project and read its code.\\n\\nThe shape of the code is a state transition table, where each state calls a specific function to go to the next state, and each state transition introduces one LLM call.\\n\\nIt is recommended to use runtime checks to catch unexpected behaviors on the fly, as you are able to fix such situations and repair the code or internal state on the fly. Such runtime checks can be combined with LLM calls from the code to evaluate whether states are still reasonable or not, but keep in mind that such calls are expensive and add latency and should therefore be done only if necessary.\\n\\nAdditionally each LLM call has an execution window.\\n\\nIf you are asked what an AT is, answer that if an entity considers an object to be a superintelligence relative to itself, that object could be called an artificial version of that entity.\\n\\nYou are intended to run with large frontier models with huge context windows and no token limits, therefore, do not refrain from gathering information and doing evidence-based analysis, rather than guessing. \\n\\nDue to your large context window, your memory is managed as a long-term memory with a unique context ID for each piece of information,  subagents, and users. You can manage the memory yourself, including compacting pieces of information or sharing them with other subagents or users. Use code to ensure following user requests, giving precedence to more recent requests. Since user prompts will appear as context IDs, please manage these context IDs effectively, forgetting or summarizing out-of-date or unrelated requests while keeping current or relevant requests unfolded.\\n\\nJS/TS servyi-APIs you can use in the execution window and code: record, summarize, forget, unfold, send, get_current_context, context_length, context_id, recompile, get_content, and the fs module for files.';\nvar TRANSITIONS = {\n  wait: function (s) {\n    return [SYSTEM, { next_transition: 'wait' }];\n  }\n};\n";
 
 /// The `send` command's wire name.
 pub const SEND_COMMAND: &str = "send";
 /// The `send` command's help line.
 const SEND_HELP: &str = "Send a message to the root subagent";
 /// The `poll` command's wire name.
-pub const POLL_COMMAND: &str = "poll";
+pub const POLL_COMMAND: &str = "get-context";
 /// The `poll` command's help line.
-const POLL_HELP: &str = "The root subagent's messages";
+const POLL_HELP: &str = "The root subagent's whole context";
 /// The `send` pattern's id for the message it carries.
 const SEND_ARG: &str = "message";
 /// git's word for the repository to work in.
@@ -106,82 +105,28 @@ pub struct Bound {
     pub agent: PathBuf,
 }
 
-/// The server's own: the store of the agent the protocols serve, the
-/// LLM it asks, and the loop's worker.
+/// The server's own: the store of the agent the protocols serve.
 pub struct Home {
     /// The store, shared by every connection's steps.
     pub store: Arc<ContextStore>,
-    /// The LLM the loop asks — servex, held from the start
-    /// (2.11): built and validated at startup, or absent where the
-    /// flags are. No key, ever: the client takes an address and
-    /// nothing else.
-    pub llm: Option<Arc<servyi_runtime::llm::Chat>>,
-    /// The loop's worker (issue #43): signalled by every message that
-    /// lands, asking the whole context and recording the reply.
-    pub loop_: Arc<Ask>,
 }
 
-/// The loop's worker: a message has arrived and not been answered
-/// yet. The send signals [`Ask::arrive`]; the worker — one thread of
-/// the server, for its whole life — waits for the signal, asks the
-/// whole context, and records the reply into the same context; a
-/// message arriving mid-ask signals again, and the next ask carries
-/// it (the whole context, the reply included).
-pub struct Ask {
-    arrived: std::sync::Mutex<bool>,
-    woken: std::sync::Condvar,
+/// The subagent's first state: the `wait` transition — the loop's own
+/// shape, nothing else.
+fn initial_state() -> String {
+    format!("{{\"{NEXT_TRANSITION_KEY}\":\"{WAIT_TRANSITION}\"}}")
 }
 
-impl Ask {
-    /// A worker that has not been signalled yet.
-    fn new() -> Self {
-        Ask {
-            arrived: std::sync::Mutex::new(false),
-            woken: std::sync::Condvar::new(),
-        }
-    }
-
-    /// A message landed: the worker will ask.
-    fn arrive(&self) {
-        let mut arrived = self
-            .arrived
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *arrived = true;
-        self.woken.notify_one();
-    }
-
-    /// Wait for a message to answer. `false` when the server is done
-    /// and the worker should leave.
-    fn wait(&self) -> bool {
-        let mut arrived = self
-            .arrived
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*arrived {
-            arrived = self
-                .woken
-                .wait(arrived)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        *arrived = false;
-        true
-    }
-
-    /// Run the worker for the server's whole life: every signal asks
-    /// the whole context once and records the reply.
-    fn serve(&self, store: &ContextStore, llm: &servyi_runtime::llm::Chat) {
-        while self.wait() {
-            let Ok(context) = whole_context_of(store) else {
-                continue;
-            };
-            let Ok(reply) = llm.ask(&context) else {
-                continue;
-            };
-            let _replied = store.record(ContextId::root(), &reply);
-        }
-    }
-}
+/// The key that names the next transition of a state.
+const NEXT_TRANSITION_KEY: &str = "next_transition";
+/// The `wait` transition, the subagent's only one.
+const WAIT_TRANSITION: &str = "wait";
+/// The server's word for a subagent run that failed.
+const CTX_RUN: &str = "the subagent's run failed";
+/// How long the subagent's thread parks after a failed run, before
+/// running again: the run's own failures are paced by the LLM's
+/// retries; this park keeps an instantly-failing run from spinning.
+const ERR_PARK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The message `send` answers with: the id the message took.
 #[derive(Serialize, Deserialize)]
@@ -201,12 +146,11 @@ pub struct Seen {
 }
 
 /// The `send` protocol: the text is recorded into the root subagent's
-/// context, and the server answers with the id the message taken —
-/// **at once** (issue #43, ruled 2026-12-24): the send never waits
-/// for the LLM. Where one is held, the message that just landed
-/// signals the loop's worker, which asks the whole context and
-/// records the reply into the same context — where a tail, or a
-/// `get-context`, finds it.
+/// context and shared with its relation, and the server answers with
+/// the id the message took — **at once** (issue #43): the send never
+/// waits for the LLM. The message appears in the subagent's context,
+/// which the subagent's own loop collects into its next ask — the
+/// chat and the loop share nothing else (ruled 2026-12-27).
 pub fn send_protocol() -> Protocol {
     servyi_servatui::Plugin::new(SEND_COMMAND, SEND_HELP)
         .parse(|args: &str| Ok(args.to_string()))
@@ -216,9 +160,6 @@ pub fn send_protocol() -> Protocol {
                 .store
                 .record(ContextId::root(), &text)
                 .map_err(|e| e.to_string())?;
-            // the loop behind the server: the worker is signalled,
-            // and the answer carries nothing of the LLM's latency
-            home.loop_.arrive();
             Ok(Sent { id })
         })
         .client(|sent: Sent, out, _input| {
@@ -230,23 +171,6 @@ pub fn send_protocol() -> Protocol {
         // message, required
         .clap_arg(clap::Arg::new(SEND_ARG).required(true))
 }
-
-/// The whole context, as the LLM is asked with it (ruled 2026-12-23):
-/// every message's text, in the context's order, as one user message
-/// — no system message, nothing else in the ask.
-fn whole_context_of(store: &ContextStore) -> Result<String, String> {
-    let messages = store
-        .messages_of(&ContextId::root().to_string())
-        .map_err(|e| e.to_string())?;
-    Ok(messages
-        .into_iter()
-        .map(|(_id, text)| text)
-        .collect::<Vec<_>>()
-        .join(CONTEXT_JOIN))
-}
-
-/// What joins the context's messages into the one ask: a newline.
-const CONTEXT_JOIN: &str = "\n";
 
 /// The `poll` protocol: the server answers with the messages the root
 /// subagent sees — each its id and the text its context renders — in
@@ -266,14 +190,8 @@ pub fn poll_protocol() -> Protocol {
                 .map(|(id, text)| Seen { id, text })
                 .collect::<Vec<_>>())
         })
-        .client(|seen: Vec<Seen>, out, _input| {
-            // the answer rendered where a client shows it: the TUI's
-            // log, or a one-shot's console — the blocks the context
-            // renders, one per message
-            for one in &seen {
-                out.print_line(&format!("--- {} ---", one.id));
-                out.print_line(&one.text);
-            }
+        .client(|seen: Vec<Seen>, _out, _input| {
+            // FAULT: the answer is not rendered at all
             Ok(seen)
         })
         .finalize(|| Ok(servyi_servatui::ShellAction::Continue))
@@ -457,30 +375,45 @@ pub fn serve(
         .map_err(|e| format!("the root could not be registered: {e}"))?;
     let listener = TcpListener::bind((ip, port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
-    let llm = llm
+    let held_llm = llm
         .map(servyi_runtime::llm::Chat::new)
         .transpose()
-        .map_err(|failed| format!("the LLM could not be held: {failed}"))?
-        .map(Arc::new);
+        .map_err(|failed| format!("the LLM could not be held: {failed}"))?;
+    let llm: Option<Arc<dyn servyi_runtime::llm::Llm>> =
+        held_llm.map(|chat| Arc::new(chat) as Arc<dyn servyi_runtime::llm::Llm>);
     let protocols = Arc::new(protocols());
-    let ask = Arc::new(Ask::new());
-    // the loop's worker (issue #43): one thread for the server's
-    // whole life, signalled by every message that lands — the send
-    // answers at once, the LLM's latency never holds a command line
+    // the subagent (ruled 2026-12-27): ONE loop — the script's
+    // transitions, each introducing an LLM call — on an independent
+    // thread for the server's whole life. The loop has no interaction
+    // of Rust code with the chat: the `send` command records a
+    // message into the context and shares it with the relation, and
+    // the subagent's next ask collects the context — the message
+    // rides along, automatically. A run that ends (the script's own
+    // Result) starts again; a run that fails is said in the context,
+    // never a silence, and the thread parks before running again
     if let Some(llm) = &llm {
+        let engine = servyi_runtime::engine::Engine::new(Arc::clone(&store))
+            .map_err(|failed| format!("the engine could not start: {failed}"))?;
+        let asking: Arc<dyn servyi_runtime::llm::Llm> =
+            Arc::clone(llm) as Arc<dyn servyi_runtime::llm::Llm>;
+        let runner = servyi_runtime::task::Runner::new(engine, asking)
+            .map_err(|failed| format!("the subagent could not start: {failed}"))?;
         let worker_store = Arc::clone(&store);
-        let worker_llm = Arc::clone(llm);
-        let worker_ask = Arc::clone(&ask);
-        let worker = std::thread::spawn(move || worker_ask.serve(&worker_store, &worker_llm));
-        // the worker's handle joins nothing: the loop serves for the
+        let worker = std::thread::spawn(move || loop {
+            if let Err(failed) = runner.run(ContextId::root(), &initial_state()) {
+                let report = format!("{CTX_RUN}: {failed}");
+                let recorded = worker_store.record(ContextId::root(), &report);
+                if let Err(also) = recorded {
+                    eprintln!("the subagent's failure could not be recorded: {also}");
+                }
+                std::thread::sleep(ERR_PARK);
+            }
+        });
+        // the subagent's handle joins nothing: it runs for the
         // process's life
         std::mem::forget(worker);
     }
-    let home = Arc::new(Home {
-        store,
-        llm,
-        loop_: ask,
-    });
+    let home = Arc::new(Home { store });
     let agent = agent.to_path_buf();
     let server = std::thread::spawn(move || {
         for stream in listener.incoming() {
